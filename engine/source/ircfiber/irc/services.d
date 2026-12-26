@@ -1,6 +1,6 @@
 /**
- * Actual-user IRC services transport (Anope NickServ, ChanServ, BotServ,
- * MemoServ, HostServ, OperServ, Global).
+ * Actual-user IRC services transport (NickServ, ChanServ, BotServ,
+ * MemoServ, HostServ, OperServ, Global) for Anope and Atheme.
  *
  * Every service operation runs over the network owner's own live IRC
  * connection, addressed to `ServiceNick@verified.services.server`, as that
@@ -54,9 +54,9 @@ import ircfiber.models.irc_event : IRCRawEvent;
 import ircfiber.services.config : ServiceId, ServicesConfig, ServicesProvider, ServicePin,
     SERVICE_COUNT, SERVICE_KEYS, SERVICE_DEFAULT_NICKS, isServiceTrusted, providerName;
 import ircfiber.services.protocol : ServicesRequest, ServicesResult, ServiceAction, ServiceStatus,
-    ServicesKeys, serviceFor, isAuthentication, permitsUnauthenticated, enforceServiceWireLimit;
+    ServicesKeys, serviceFor, isAuthentication, permitsUnauthenticated, enforceServiceWireLimit, isChannelModeration, token;
 import ircfiber.services.privacy : serviceTarget, sensitiveServiceMessage;
-import ircfiber.irc.services_grammar : AnopeRelease, anopeCandidateRelease;
+import ircfiber.irc.services_grammar : ServicesFamily, servicesFamily;
 public import ircfiber.engine.session_snapshot : NativeQuietMarker;
 
 // ── Limits ─────────────────────────────────────────────────────────────────
@@ -101,15 +101,23 @@ enum string SERVICES_FENCE_PREFIX = "ifsvc";
 /// saturates the ledger: structured authentication then waits for a new
 /// socket rather than guess which verdict belonged to which request.
 enum size_t SERVICES_LEGACY_AUTH_MAX = 8;
+/// Atheme ignores a user for 30 s after `flood_msgs` (7) lines to its services
+/// within `flood_time` (10 s), and bans them at the third offence. These are the
+/// lines which may leave at once and the wait before each further one; the rest
+/// of its allowance is for what the person types.
+enum long SERVICES_PACE_BURST = 5;
+enum long SERVICES_PACE_STEP_MS = 1_600;
+/// How long nothing is sent after services said they ignore us.
+enum long SERVICES_FLOOD_IGNORE_MS = 35_000;
 /// Unresolved `+reply` lines one frame keeps while its own echo is pending.
 enum size_t SERVICES_FRAME_MAX_UNRESOLVED = 64;
 
-/// Pure classifier for UNTAGGED legacy-auth verdicts (Anope 2.0, no
+/// Pure classifier for UNTAGGED legacy-auth verdicts (Anope 2.0, Atheme, no
 /// echo-message, ircd aliases such as `ID <pass>`): given the NickServ
 /// endpoint's CTCP VERSION text ("" unknown) and one formatting-stripped
 /// NickServ→us line, true iff it is the terminal reply (acknowledgement or
-/// any refusal) of IDENTIFY/GROUP/RECOVER/GHOST/RELEASE/REGISTER/CONFIRM in
-/// any shipped locale. Supplied by the identity adapters; without it an
+/// any refusal) of a command `isLegacyAuthCommand` knows, in any shipped
+/// locale. Supplied by the identity adapters; without it an
 /// untagged legacy request stays pending until the socket is replaced.
 alias LegacyAuthTerminal = bool function(string versionText, string plainLine);
 
@@ -172,6 +180,10 @@ interface ServicesHost {
     /// (`"@"`, `"~@"`, `""` = member without status). False when we are
     /// not a member as far as NAMES/JOIN told us.
     bool ownChannelStatus(string channel, out string prefixes);
+    /// ditto, for any member of that roster.
+    bool channelMember(string channel, string nick, out string prefixes);
+    /// A client's own unlabelled ban list read of `channel` is on the wire.
+    bool clientBanListPending(string channel);
     /// The Fiber-managed network, whose NickServ accounts the gateway provisions.
     bool managedNetwork();
 }
@@ -271,7 +283,42 @@ struct ServiceEffect {
     string[] params;
     string msgid;
     long atMs;
+    /// Seen after the frame's own command body was written.
+    bool afterBody;
 }
+
+/// One 367 row. `setAt` is the server's own time in seconds.
+struct ChannelBanEntry {
+    string mask;
+    string setBy;
+    long setAt;
+}
+
+/// One ordinary channel command between two server PING fences. IRC answers
+/// a connection's commands in order, so what arrives between the PONGs is
+/// this command's own result or other people's concurrent events.
+struct ServiceLiveSpec {
+    /// "" only waits until everything the server sent so far has arrived.
+    string line;
+    bool mutating;
+    /// Final guard, as `ServiceFrameSpec.preflight`.
+    bool delegate() preflight;
+    /// Channel whose 367/368 rows the line asks for.
+    string banList;
+}
+
+struct ServiceLiveFrame {
+    /// Both fences came back and nothing was dropped.
+    bool complete;
+    string reason;
+    /// MODE, KICK, PART, QUIT, NICK and error numerics, in arrival order.
+    ServiceEffect[] events;
+    /// The ban list ended (368) and every row named its setter and time.
+    bool listed;
+    ChannelBanEntry[] bans;
+}
+
+alias ServiceLiveDone = void delegate(ServiceLiveFrame frame);
 
 /// Asynchronous frames: true once the collected evidence is terminal.
 alias ServiceFrameTerminal = bool delegate(const ref ServiceFrame frame);
@@ -306,6 +353,9 @@ struct ServiceFrameSpec {
     /// Pure final guard, evaluated again whenever the paced body is offered
     /// for writing. False/exception fails closed without sending the body.
     bool delegate() preflight;
+    /// For a mutating frame, opt in an exact public effect from a separately
+    /// verified actor (e.g. the channel's assigned bot). Never opt in PMs.
+    bool delegate(const ref ServiceEffect effect) matchEffectMessage;
 }
 
 /// A verified pseudoclient.
@@ -320,6 +370,13 @@ struct ServicesEndpoint {
 
     /// `Nick@server`: addresses the services server explicitly.
     string target() const @safe pure nothrow { return nick ~ "@" ~ server; }
+}
+
+/// Server-confirmed refusal of a pending JOIN. Kept only on this connection.
+struct ServicesJoinRefusal {
+    string channel;
+    string code;
+    ulong serial;
 }
 
 /// A suppressed WHOIS answer.
@@ -349,13 +406,21 @@ interface ServicesOperation {
     void run(ServicesTransaction txn);
 }
 
-private ServicesOperation[ServiceAction] gServicesOperations;
+private ServicesOperation[][ServiceAction] gServicesOperations;
 
-/// Registers the adapter for `action` (not `discover`, which is built in).
+/// Adds an adapter for `action` (not `discover`, which is built in). Each
+/// services package has its own; the newest one which supports the observed
+/// version runs.
 void registerServicesOperation(ServiceAction action, ServicesOperation op) {
     enforce(action != ServiceAction.discover, "discover is built into the transport");
     enforce(op !is null, "null services operation");
-    gServicesOperations[action] = op;
+    gServicesOperations[action] ~= op;
+}
+
+private ServicesOperation operationFor(ServiceAction action, const ref ServicesEndpoint endpoint) {
+    foreach_reverse (op; gServicesOperations.get(action, null))
+        if (op.supports(endpoint)) return op;
+    return null;
 }
 
 /// Removes every registered adapter (tests).
@@ -381,6 +446,15 @@ final class ServicesTransaction {
     private ulong targetGeneration;
     private string[] secrets;
     private PendingFrame* frameState;
+    private ServicesJoinRefusal claimedJoin;
+    private bool assistedJoinQueued;
+    private bool assistedJoinSent;
+    private PendingLive* liveState;
+    /// Runs in the moderation lane: ChanServ is optional, and the outcome is
+    /// `unconfirmed` exactly when a line that changes state was written.
+    private bool moderation;
+    private bool mutationSent;
+    private void delegate(ServiceStatus) finishHook;
     private void delegate(ServicesResult) deliver;
     private struct HelpKey {
         ServiceId service;
@@ -437,6 +511,87 @@ final class ServicesTransaction {
         return transport.host.ownChannelStatus(channel, prefixes);
     }
 
+    /// Live status prefixes of any channel member; false when not a member.
+    bool channelMember(string channel, string nick, out string prefixes) {
+        return transport.host.channelMember(channel, nick, prefixes);
+    }
+    bool isOwnNick(string nick) { return transport.host.isOwnNick(nick); }
+    bool hasCapability(string name) { return transport.host.hasCapability(name); }
+    /// Identity changes seen for the request's `targetNick`.
+    @property ulong targetChanges() const { return targetGeneration; }
+    /// A line that changes state has been written.
+    @property bool mutated() const { return mutationSent; }
+    /// Runs once, before the result is delivered, however the request ends.
+    void onFinish(void delegate(ServiceStatus) hook) { finishHook = hook; }
+
+    /// Runs one fenced channel command as the live user (moderation only).
+    void live(ServiceLiveSpec spec, ServiceLiveDone done) {
+        enforce(moderation && !finished, "services transaction already finished");
+        enforce(frameState is null && liveState is null, "one frame at a time per transaction");
+        transport.startLive(this, spec, done);
+    }
+
+    /// `line` reaches others unsplit.
+    bool fitsLive(string line) {
+        return line.length + 2 + transport.host.ownPrefixBytes() <= transport.host.lineLimit();
+    }
+
+    /// Locks and verifies ChanServ for a moderation request; `endpoint` and
+    /// `frame` then address it as in any ChanServ transaction. Never waits
+    /// for another request.
+    void acquireChanServ(void delegate(bool ok, string reason) done) {
+        enforce(moderation && !finished, "services transaction already finished");
+        transport.acquireChanServ(this, done);
+    }
+
+    /// The current, unspent refusal for this actor and channel.
+    ServicesJoinRefusal refusedJoin(string channel) {
+        if (transport.refusedJoinClaimed || !transport.currentJoinRefusal(this, channel))
+            return ServicesJoinRefusal.init;
+        return transport.latestJoinRefusal;
+    }
+
+    /// Consume this review before the first native effect. No retry after an
+    /// uncertain result, even if the caller creates another request ID.
+    bool claimJoinRefusal(const ref ServicesJoinRefusal refusal) {
+        if (!refusal.serial || refusedJoin(refusal.channel).serial != refusal.serial) return false;
+        transport.refusedJoinClaimed = true;
+        claimedJoin = refusal;
+        return true;
+    }
+
+    bool joinAssistCurrent() {
+        return claimedJoin.serial && transport.latestJoinRefusal.serial == claimedJoin.serial
+            && transport.currentJoinRefusal(this, claimedJoin.channel);
+    }
+
+    /// A key learned from the verified GETKEY frame can only go straight to
+    /// the private paced socket queue. Wait for the actual JOIN outcome.
+    void joinAfterAssist(string key = "") {
+        if (!joinAssistCurrent() || assistedJoinQueued || assistedJoinSent) {
+            complete(ServiceStatus.unconfirmed, "join_refusal_changed");
+            return;
+        }
+        if (key.length) {
+            try {
+                token(key);
+                enforce(!key.canFind(','), "Invalid channel key");
+            } catch (Exception) {
+                complete(ServiceStatus.unconfirmed, "join_key_unrecognized");
+                return;
+            }
+        }
+        const line = "JOIN " ~ claimedJoin.channel ~ (key.length ? " " ~ key : "");
+        if (line.length + 2 > transport.host.lineLimit()
+                || !transport.enqueue(line, this, false, capAt, "")) {
+            complete(ServiceStatus.unconfirmed, "join_not_sent");
+            return;
+        }
+        assistedJoinQueued = true;
+        transport.queue[$ - 1].assistedJoin = true;
+        transport.host.wake();
+    }
+
     /// Whether `body` fits one line to the primary endpoint (no splitting
     /// ever; never a CTCP, so it cannot pose as a fence).
     bool fits(string body) { return transport.fitsTo(ep, body); }
@@ -454,6 +609,7 @@ final class ServicesTransaction {
     /// Sends one ordinary, non-sensitive (read) frame to a secondary
     /// service whose state the primary operation depends on. Allowed
     /// edges only (`peerAllowed`): HostServ → NickServ (own vhost via INFO),
+    /// MemoServ → NickServ (selected recipient INFO for CHECK/CANCEL),
     /// BotServ → ChanServ (STATUS/LEVELS/ACCESS policy) and ChanServ →
     /// BotServ (assigned bot INFO for TOPIC). Peer locks never wait, so two
     /// transactions cannot deadlock. The peer's lock is taken for the rest
@@ -544,6 +700,11 @@ final class ServicesTransaction {
         });
     }
 
+    /// Something about the network which only changes when its services
+    /// restart (role templates, the commands it offers): kept for the epoch.
+    string[] serviceFact(string name) { return transport.facts.get(name, null); }
+    void rememberServiceFact(string name, string[] value) { transport.facts[name] = value; }
+
     /// Bounded formatting/control-free details. Credential operations omit
     /// raw replies entirely: Anope may wrap an echoed password/code across
     /// lines, where whole-string redaction cannot remove every fragment.
@@ -563,7 +724,13 @@ final class ServicesTransaction {
     void complete(ServiceStatus status, string reasonCode = "", Json data = Json.undefined,
             string revision = "", Json capabilities = Json.undefined, string[] details = null) {
         if (finished) return;
-        if (status == ServiceStatus.confirmed && (frameIncomplete || framesCompleted == 0)) {
+        if (moderation) {
+            // An optional ChanServ probe may fail without weakening the proof.
+            if (status == ServiceStatus.confirmed && framesCompleted == 0) status = ServiceStatus.unconfirmed;
+            if (mutationSent && (status == ServiceStatus.stale || status == ServiceStatus.unavailable))
+                status = ServiceStatus.unconfirmed;
+            else if (!mutationSent && status == ServiceStatus.unconfirmed) status = ServiceStatus.unavailable;
+        } else if (status == ServiceStatus.confirmed && (frameIncomplete || framesCompleted == 0)) {
             status = ServiceStatus.unconfirmed;
             reasonCode = "frame_incomplete";
         }
@@ -609,6 +776,28 @@ private struct PendingFrame {
     size_t retainedBytes;
 }
 
+private struct PendingLive {
+    ServicesTransaction txn;
+    ServiceLiveSpec spec;
+    ServiceLiveDone done;
+    ServiceLiveFrame frame;
+    string startToken;
+    string endToken;
+    bool collecting;
+    bool bodySent;
+    bool truncated;
+    /// Rows of the list being received; a 368 without a bad row publishes it.
+    ChannelBanEntry[] rows;
+    bool badRow;
+    long deadlineMs;
+    ulong capabilityGeneration;
+    ulong targetGeneration;
+    size_t retainedBytes;
+}
+
+/// Moderation needs no service, so it holds a slot of its own.
+private enum MODERATION_SLOT = SERVICE_COUNT;
+
 /// One legacy NickServ authentication command awaiting its verdict.
 private struct LegacyAuth {
     /// Sent as a PRIVMSG, so echo-message returns it with a msgid.
@@ -647,6 +836,9 @@ private struct ServiceSlot {
     ServicesTransaction txn;
     /// Late replies of a dead frame on this service stay private.
     LateQuarantine late;
+    /// The last frame's end fence came back and nothing was sent there since:
+    /// the service owes no reply.
+    bool heardOut;
 }
 
 private struct QueuedLine {
@@ -656,6 +848,9 @@ private struct QueuedLine {
     /// Owning transaction ("" for probes).
     ServicesTransaction txn;
     bool isBody;
+    /// Services server this line goes to; "" for one the ircd answers itself.
+    string server;
+    bool assistedJoin;
 }
 
 private struct WhoisProbe {
@@ -703,7 +898,7 @@ struct ServicesQuietMarker {
 final class ServicesTransport {
     private ServicesHost host;
     private string stateEpoch;
-    private ServiceSlot[SERVICE_COUNT] slots;
+    private ServiceSlot[SERVICE_COUNT + 1] slots;
     private DiscoveryRun discovery;
     private QueuedLine[] queue;
     private WhoisProbe[] whoisProbes;
@@ -712,6 +907,12 @@ final class ServicesTransport {
     private string[] dedupOrder;
     private long[string] privateMsgids;
     private string[] privateMsgidOrder;
+    private string[][string] facts;
+    /// When the whole burst may leave again (see SERVICES_PACE_BURST).
+    private long paceFullAt;
+    private long floodedUntil;
+    /// Only the verified Atheme server uses the extra services flood budget.
+    private string pacedServer;
     private ServicesQuietMarker quiet;
     private NativeQuietMarker nativeQuiet;
     private ServicesRequest nativeRequest;
@@ -735,6 +936,12 @@ final class ServicesTransport {
     private string[] foreignMsgidOrder;
     private ulong generation = 1;
     private ulong[string] channelGenerations;
+    private uint latestChannelGeneration;
+    private ServicesJoinRefusal latestJoinRefusal;
+    private long joinRefusalUntil;
+    private ServicesActor joinRefusalActor;
+    private ulong joinRefusalSerial;
+    private bool refusedJoinClaimed;
     private ulong invalidationSerial = 1;
     private string invalidatedChannel;
     private string invalidatedTarget;
@@ -748,11 +955,17 @@ final class ServicesTransport {
         // Keep authority and channel counters separate: evicting channel
         // state must never recreate an earlier review's generation by sum.
         ulong value = generation << 32;
-        auto channel = req.params["channel"];
-        if (channel.type == Json.Type.string)
-            foreach (key, count; channelGenerations)
-                if (host.sameNick(key, channel.get!string)) return value | count;
-        return value;
+        ulong newest;
+        foreach (field; ["channel", "targetChannel"]) {
+            auto channel = req.params[field];
+            if (channel.type != Json.Type.string) continue;
+            foreach (key, generation; channelGenerations)
+                if (host.sameNick(key, channel.get!string)) {
+                    if (generation > newest) newest = generation;
+                    break;
+                }
+        }
+        return value | newest;
     }
 
     private void noteInvalidation(string channel = "", string target = "") {
@@ -762,14 +975,17 @@ final class ServicesTransport {
     }
 
     private void invalidateChannel(string channel) {
+        // All channels share an increasing stamp so, for a two-channel
+        // review, a change to either channel advances max(source, target).
+        if (latestChannelGeneration == uint.max) {
+            latestChannelGeneration = 0;
+            channelGenerations = null;
+            invalidateCapabilities();
+        }
+        const stamp = ++latestChannelGeneration;
         foreach (key, ref count; channelGenerations)
             if (host.sameNick(key, channel)) {
-                if (count == uint.max) {
-                    count = 0;
-                    invalidateCapabilities();
-                    return;
-                }
-                ++count;
+                count = stamp;
                 noteInvalidation(key);
                 return;
             }
@@ -780,7 +996,7 @@ final class ServicesTransport {
             invalidateCapabilities();
             return;
         }
-        channelGenerations[channel] = 1;
+        channelGenerations[channel] = stamp;
         noteInvalidation(channel);
     }
 
@@ -1156,6 +1372,8 @@ final class ServicesTransport {
                 break;
         }
 
+        if (isChannelModeration(req.action)) return admitModeration(req, complete, epoch, capAt);
+
         const cfg = host.servicesConfig();
         if (cfg.provider == ServicesProvider.disabled) return answer(ServiceStatus.unavailable, "services_disabled");
         if (activeCount() >= ServicesKeys.maxActivePerConnection)
@@ -1167,8 +1385,8 @@ final class ServicesTransport {
             return;
         }
 
-        auto op = req.action in gServicesOperations;
-        if (op is null) return answer(ServiceStatus.unavailable, "adapter_unavailable");
+        if (req.action !in gServicesOperations) return answer(ServiceStatus.unavailable, "adapter_unavailable");
+        if (host.nowMs() < floodedUntil) return answer(ServiceStatus.unavailable, "services_flood");
         const service = serviceFor(req.action);
         auto slot = &slots[service];
         syncNativeSocket();
@@ -1190,18 +1408,170 @@ final class ServicesTransport {
         auto txn = new ServicesTransaction(this, req, service, epoch, actor, complete, capAt);
         slot.txn = txn;
         host.markerChanged();
-        auto operation = *op;
         resolveEndpoint(txn, service, cfg, (bool ok, string reason, ServicesEndpoint endpoint) {
             if (txn.finished) return;
             if (!ok) return txn.complete(ServiceStatus.unavailable, reason);
             txn.ep = endpoint;
-            if (!operation.supports(endpoint)) return txn.complete(ServiceStatus.unavailable, "version_unsupported");
+            auto operation = operationFor(txn.req.action, endpoint);
+            if (operation is null) return txn.complete(ServiceStatus.unavailable, "version_unsupported");
             try operation.run(txn);
             catch (Exception) {
                 txn.complete(txn.bodiesWritten ? ServiceStatus.unconfirmed : ServiceStatus.unavailable,
                     "adapter_error");
             }
         });
+    }
+
+    /// Channel authority is the live connection's own: services may be absent.
+    private void admitModeration(ServicesRequest req, void delegate(ServicesResult) complete, string epoch,
+            long capAt) {
+        auto operations = req.action in gServicesOperations;
+        if (operations is null)
+            return answerRequest(req, complete, epoch, ServiceStatus.unavailable, "adapter_unavailable");
+        auto slot = &slots[MODERATION_SLOT];
+        if (slot.txn !is null || activeCount() >= ServicesKeys.maxActivePerConnection)
+            return answerRequest(req, complete, epoch, ServiceStatus.unavailable, "moderation_busy");
+        auto txn = new ServicesTransaction(this, req, ServiceId.chanServ, epoch, host.actor(), complete, capAt);
+        txn.moderation = true;
+        slot.txn = txn;
+        host.markerChanged();
+        try (*operations)[$ - 1].run(txn);
+        catch (Exception) txn.complete(ServiceStatus.unavailable, "adapter_error");
+    }
+
+    private void acquireChanServ(ServicesTransaction txn, void delegate(bool, string) done) {
+        const cfg = host.servicesConfig();
+        if (cfg.provider == ServicesProvider.disabled) return done(false, "services_disabled");
+        if (host.nowMs() < floodedUntil) return done(false, "services_flood");
+        auto slot = &slots[ServiceId.chanServ];
+        if (slot.txn is txn) return done(true, "");
+        if (!isServiceTrusted(cfg, ServiceId.chanServ)) return done(false, "untrusted_endpoint");
+        if (slot.txn !is null || host.manualLinePending(cfg.pins[ServiceId.chanServ].nick))
+            return done(false, "service_busy");
+        slot.txn = txn;
+        host.markerChanged();
+        resolveEndpoint(txn, ServiceId.chanServ, cfg, (bool ok, string reason, ServicesEndpoint endpoint) {
+            if (txn.finished) return;
+            if (ok) txn.ep = endpoint;
+            done(ok, reason);
+        });
+    }
+
+    // ── Fenced channel commands (moderation) ─────────────────────────
+
+    private void startLive(ServicesTransaction txn, ServiceLiveSpec spec, ServiceLiveDone done) {
+        auto l = new PendingLive;
+        l.txn = txn;
+        l.spec = spec;
+        l.done = done;
+        l.capabilityGeneration = txn.capabilityGeneration();
+        l.targetGeneration = txn.targetGeneration;
+        l.endToken = fenceToken();
+        l.deadlineMs = host.nowMs() + SERVICES_ORDINARY_DEADLINE_MS;
+        if (l.deadlineMs > txn.capAt) l.deadlineMs = txn.capAt;
+        txn.liveState = l;
+        if (spec.line.length) l.startToken = fenceToken();
+        else l.collecting = true;
+        if (!enqueue("PING " ~ (spec.line.length ? l.startToken : l.endToken), txn, false, l.deadlineMs, "")) {
+            closeLive(l, false, "queue_full");
+            return;
+        }
+        host.wake();
+    }
+
+    private void closeLive(PendingLive* l, bool complete, string reason) {
+        auto txn = l.txn;
+        if (txn.liveState !is l) return;
+        txn.liveState = null;
+        dropQueued(txn);
+        l.frame.complete = complete && !l.truncated;
+        l.frame.reason = l.truncated ? "reply_truncated" : reason;
+        if (l.frame.complete) ++txn.framesCompleted;
+        if (txn.finished) return;
+        try l.done(l.frame);
+        catch (Exception) txn.complete(ServiceStatus.unavailable, "adapter_error");
+    }
+
+    private void dropQueued(ServicesTransaction txn) {
+        size_t keep;
+        foreach (q; queue)
+            if (q.txn !is txn) queue[keep++] = q;
+        queue[keep .. $] = QueuedLine.init;
+        queue = queue[0 .. keep];
+    }
+
+    /// True = consumed: our own fence, or a row of our own ban list read.
+    private bool observeLive(ref IRCRawEvent ev) {
+        import std.string : indexOf;
+        auto txn = slots[MODERATION_SLOT].txn;
+        if (txn is null || txn.liveState is null) return false;
+        auto l = txn.liveState;
+        const cmd = ev.command;
+        const fromServer = ev.prefix.indexOf('!') < 0;
+        auto params = ev.getParams();
+        if (cmd == "PONG") {
+            if (!fromServer || !params.length) return false;
+            if (!l.collecting && params[$ - 1] == l.startToken) {
+                l.collecting = true;
+                if (enqueue(l.spec.line, txn, true, l.deadlineMs, "")
+                        && enqueue("PING " ~ l.endToken, txn, false, l.deadlineMs, "")) host.wake();
+                else closeLive(l, false, "queue_full");
+                return true;
+            }
+            if (l.collecting && params[$ - 1] == l.endToken) {
+                closeLive(l, true, "");
+                return true;
+            }
+            return false;
+        }
+        if (!l.collecting) return false;
+        // Unlabelled commands never get a labelled or batched answer.
+        if (l.spec.banList.length && fromServer && (cmd == "367" || cmd == "368")
+                && params.length >= 2 && host.sameNick(params[1], l.spec.banList)
+                && !ev.getTag("label").length && !ev.getTag("batch").length) {
+            if (cmd == "367") {
+                ChannelBanEntry row;
+                bool good = params.length >= 5 && params[2].length && params[3].length;
+                if (good) {
+                    try row = ChannelBanEntry(params[2], params[3], params[4].to!long);
+                    catch (Exception) good = false;
+                }
+                if (!good || row.setAt <= 0) l.badRow = true;
+                else if (l.rows.length < SERVICES_FRAME_MAX_LINES && retainLive(l, ChannelBanEntry.sizeof
+                        + row.mask.length + row.setBy.length)) l.rows ~= row;
+                else l.truncated = true;
+            } else {
+                // A client's list may share the window; the last one is newest.
+                l.frame.listed = !l.badRow;
+                l.frame.bans = l.rows;
+                l.rows = null;
+                l.badRow = false;
+            }
+            return !host.clientBanListPending(l.spec.banList);
+        }
+        const error = fromServer && cmd.length == 3 && cmd[0] >= '4' && cmd[0] <= '9';
+        if (error || cmd == "MODE" || cmd == "KICK" || cmd == "PART" || cmd == "QUIT" || cmd == "NICK") {
+            ServiceEffect e;
+            e.command = cmd;
+            e.prefix = ev.prefix;
+            e.params = params;
+            e.atMs = host.nowMs();
+            e.afterBody = l.bodySent;
+            size_t bytes = ServiceEffect.sizeof + e.prefix.length;
+            foreach (p; params) bytes += p.length + string.sizeof;
+            if (l.frame.events.length < SERVICES_FRAME_MAX_LINES && retainLive(l, bytes)) l.frame.events ~= e;
+            else l.truncated = true;
+        }
+        return false;
+    }
+
+    private bool retainLive(PendingLive* l, size_t bytes) {
+        if (bytes > SERVICES_FRAME_MAX_BYTES - l.retainedBytes) {
+            l.truncated = true;
+            return false;
+        }
+        l.retainedBytes += bytes;
+        return true;
     }
 
     /// A manual (raw/alias/msg/bouncer/auto) line targets a service whose
@@ -1244,6 +1614,75 @@ final class ServicesTransport {
         foreach (ref p; whoisProbes)
             foreach (n; splitTargets(nicks))
                 if (host.sameNick(n, p.nick)) p.shared_ = true;
+    }
+
+    /// A line from outside this transport is about to be written. Its replies
+    /// can arrive at any time, and services count it like ours.
+    void noteOutgoing(string line) {
+        if (!pacedServer.length) return;
+        foreach (id; lineServiceTargets(line, host.servicesConfig())) {
+            slots[id].heardOut = false;
+            chargePace(host.nowMs());
+        }
+    }
+
+    private bool currentJoinRefusal(ServicesTransaction txn, string channel) {
+        if (!latestJoinRefusal.serial || !host.sameNick(latestJoinRefusal.channel, channel)
+                || !txn.live() || host.nowMs() >= joinRefusalUntil || host.nowMs() >= txn.capAt)
+            return false;
+        const live = host.actor();
+        const slot = &slots[txn.ep.service];
+        return live.state == ServicesActorState.account && txn.startActor.state == live.state
+            && joinRefusalActor.state == live.state && host.sameNick(live.account, txn.startActor.account)
+            && host.sameNick(live.account, joinRefusalActor.account)
+            && slot.pin == PinState.verified && slot.endpoint == txn.ep;
+    }
+
+    /// An ordinary outgoing JOIN supersedes assistance for that target.
+    void noteJoinAttempt(string channel) {
+        if (latestJoinRefusal.serial && host.sameNick(latestJoinRefusal.channel, channel))
+            latestJoinRefusal = ServicesJoinRefusal.init;
+        auto txn = slots[ServiceId.chanServ].txn;
+        if (txn !is null && txn.claimedJoin.serial && host.sameNick(txn.claimedJoin.channel, channel))
+            cancelTransaction(txn, "join_superseded");
+    }
+
+    /// Called only for live server numerics correlated to a pending JOIN.
+    void noteRefusedJoin(string channel, string code) {
+        const epoch = host.liveEpoch();
+        if (!epoch.length) return;
+        syncEpoch(epoch);
+        latestJoinRefusal = ServicesJoinRefusal.init;
+        auto txn = slots[ServiceId.chanServ].txn;
+        if (txn !is null && txn.assistedJoinSent && host.sameNick(txn.claimedJoin.channel, channel)) {
+            txn.complete(ServiceStatus.rejected, "join_refused",
+                Json(["kind": Json("channelJoinAssist"), "channel": Json(channel)]));
+            return;
+        }
+        if (code != "473" && code != "474" && code != "475") return;
+        const actor = host.actor();
+        if (actor.state != ServicesActorState.account) return;
+        if (++joinRefusalSerial == 0) ++joinRefusalSerial;
+        latestJoinRefusal = ServicesJoinRefusal(channel, code, joinRefusalSerial);
+        joinRefusalActor = actor;
+        joinRefusalUntil = host.nowMs() + 120_000;
+        refusedJoinClaimed = false;
+    }
+
+    /// Called only for our live JOIN echo, not a holder replay.
+    void noteJoined(string channel) {
+        if (latestJoinRefusal.serial && host.sameNick(latestJoinRefusal.channel, channel))
+            latestJoinRefusal = ServicesJoinRefusal.init;
+        auto txn = slots[ServiceId.chanServ].txn;
+        if (txn is null || !txn.assistedJoinSent || !host.sameNick(txn.claimedJoin.channel, channel)) return;
+        const actor = host.actor();
+        if (!txn.live() || actor.state != txn.startActor.state
+                || !host.sameNick(actor.account, txn.startActor.account)) {
+            cancelTransaction(txn, "actor_changed");
+            return;
+        }
+        txn.complete(ServiceStatus.confirmed, "",
+            Json(["kind": Json("channelJoinAssist"), "channel": Json(channel)]));
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────
@@ -1475,7 +1914,12 @@ final class ServicesTransport {
     void onConfigChanged() {
         invalidateCapabilities();
         cancelAll("config_changed");
-        foreach (ref s; slots) s.pin = PinState.unknown;
+        pacedServer = "";
+        facts = null;
+        foreach (ref s; slots) {
+            s.pin = PinState.unknown;
+            s.heardOut = false;
+        }
     }
 
     /// Authoritative own operator transition (MODE, 381 or 221).
@@ -1491,8 +1935,18 @@ final class ServicesTransport {
         foreach (ref s; slots) {
             auto txn = s.txn;
             if (txn is null) continue;
-            if (isAuthentication(txn.req.action)) {
-                if (auto f = txn.frameState) {
+            auto f = txn.frameState;
+            // Atheme SET ACCOUNTNAME logs the sessions out and back in
+            // before acknowledging the end fence. Only that dispatched write
+            // may collect the named transition instead of losing its review.
+            const renaming = f !is null && f.bodySent && f.spec.mutating
+                && txn.req.action == ServiceAction.accountSet
+                && servicesFamily(txn.ep.version_) == ServicesFamily.atheme
+                && txn.req.params["option"].get!string == "display"
+                && (actor.state == ServicesActorState.none || (actor.state == ServicesActorState.account
+                    && host.sameNick(actor.account, txn.req.params["value"].get!string)));
+            if (isAuthentication(txn.req.action) || renaming) {
+                if (f !is null) {
                     if (f.frame.accountChanges.length < SERVICES_FRAME_MAX_LINES
                             && retainFrameBytes(f, ServicesActor.sizeof + actor.account.length))
                         f.frame.accountChanges ~= actor;
@@ -1557,6 +2011,7 @@ final class ServicesTransport {
             if (auto f = txn.frameState) {
                 if (now >= f.deadlineMs) frameDeadline(f);
             }
+            if (auto l = txn.liveState) if (now >= l.deadlineMs) closeLive(l, false, "deadline");
             if (s.txn is txn && !txn.finished && now >= txn.capAt)
                 cancelTransaction(txn, "deadline");
         }
@@ -1601,17 +2056,24 @@ final class ServicesTransport {
                 queue = queue[1 .. $];
                 continue;
             }
+            if (queue[0].assistedJoin && !queue[0].txn.joinAssistCurrent()) {
+                queue[0].txn.complete(ServiceStatus.unconfirmed, "join_refusal_changed");
+                continue;
+            }
             if (queue[0].isBody && queue[0].txn !is null) {
                 auto txn = queue[0].txn;
                 auto f = txn.frameState;
-                if (f !is null && f.spec.mutating) {
+                auto l = txn.liveState;
+                auto preflight = l !is null ? l.spec.preflight : f !is null ? f.spec.preflight : null;
+                if (preflight !is null || (l !is null ? l.spec.mutating : f !is null && f.spec.mutating)) {
                     const actor = host.actor();
-                    bool valid = f.capabilityGeneration == txn.capabilityGeneration()
-                        && f.targetGeneration == txn.targetGeneration
+                    bool valid = (l !is null ? l.capabilityGeneration : f.capabilityGeneration)
+                            == txn.capabilityGeneration()
+                        && (l !is null ? l.targetGeneration : f.targetGeneration) == txn.targetGeneration
                         && actor.state == txn.startActor.state
                         && host.sameNick(actor.account, txn.startActor.account);
-                    if (valid && f.spec.preflight !is null) {
-                        try valid = f.spec.preflight();
+                    if (valid && preflight !is null) {
+                        try valid = preflight();
                         catch (Exception) { valid = false; }
                     }
                     if (!valid) {
@@ -1620,9 +2082,28 @@ final class ServicesTransport {
                     }
                 }
             }
+            if (mustWait(queue[0], now)) return "";
             return queue[0].line;
         }
         return "";
+    }
+
+    private bool mustWait(const ref QueuedLine line, long now) const {
+        return pacedServer.length && line.server.length && icmp(line.server, pacedServer) == 0
+            && (now < floodedUntil || now < paceFullAt - (SERVICES_PACE_BURST - 1) * SERVICES_PACE_STEP_MS);
+    }
+
+    /// How long the last of `lines` further lines to `server` waits for its turn.
+    private long paceDelay(string server, size_t lines, long now) const {
+        if (!pacedServer.length || icmp(server, pacedServer) != 0) return 0;
+        foreach (ref q; queue) if (q.server.length) ++lines;
+        const at = (paceFullAt > now ? paceFullAt : now)
+            + (cast(long) lines - SERVICES_PACE_BURST) * SERVICES_PACE_STEP_MS;
+        return at > now ? at - now : 0;
+    }
+
+    private void chargePace(long now) {
+        paceFullAt = (paceFullAt > now ? paceFullAt : now) + SERVICES_PACE_STEP_MS;
     }
 
     /// The line `nextWrite` returned was written to the socket.
@@ -1636,9 +2117,22 @@ final class ServicesTransport {
         if (!queue.length) return;
         auto q = queue[0];
         queue = queue[1 .. $];
+        if (q.server.length) chargePace(host.nowMs());
+        if (q.assistedJoin) {
+            q.txn.assistedJoinQueued = false;
+            q.txn.assistedJoinSent = true;
+            q.txn.bodiesWritten = true;
+        }
         if (q.isBody && q.txn !is null) {
             q.txn.bodiesWritten = true;
-            if (auto f = q.txn.frameState) f.bodySent = true;
+            if (auto f = q.txn.frameState) {
+                f.bodySent = true;
+                if (f.spec.mutating) q.txn.mutationSent = true;
+            }
+            if (auto l = q.txn.liveState) {
+                l.bodySent = true;
+                if (l.spec.mutating) q.txn.mutationSent = true;
+            }
         }
     }
 
@@ -1653,6 +2147,7 @@ final class ServicesTransport {
         const cmd = ev.command;
         if (!historical) recordEffect(ev);
         if (!historical) observeCapabilityEvent(ev);
+        if (!historical && observeLive(ev)) return true;
         if (cmd.length == 3 && cmd[0] >= '0' && cmd[0] <= '9')
             return historical ? false : interceptNumeric(ev);
         if (cmd == "QUIT" || cmd == "NICK" || cmd == "CHGHOST") {
@@ -1693,6 +2188,16 @@ final class ServicesTransport {
         if (id == ServiceId.nickServ && host.isOwnNick(target)
                 && (slot.pin != PinState.verified || matchesEndpoint(ev, slot.endpoint)))
             observeLegacyAuthReply(ev, text, slot.endpoint);
+        if (host.isOwnNick(target) && slot.pin == PinState.verified && matchesEndpoint(ev, slot.endpoint)
+                && servicesFamily(slot.endpoint.version_) == ServicesFamily.atheme
+                && isFloodNotice(stripIrcFormatting(text))
+                // A memo can say anything.
+                && (slot.txn is null || slot.txn.req.action != ServiceAction.memoRead)) {
+            floodedUntil = host.nowMs() + SERVICES_FLOOD_IGNORE_MS;
+            // They dropped lines without a word, so nothing under way can still be told.
+            foreach (ref s; slots) if (s.txn !is null) cancelTransaction(s.txn, "services_flood");
+            return false;
+        }
         // Late private replies of a frame that timed out or was cancelled
         // after its command left, or of a previous engine's in-flight
         // transaction (holder marker): private until bounded expiry.
@@ -1763,11 +2268,16 @@ final class ServicesTransport {
             if (txn is null || txn.frameState is null) continue;
             auto f = txn.frameState;
             if (f.phase == FramePhase.awaitStart) continue;
-            // Messages count only from this transaction's pseudoclient to a
-            // non-private target (a `$mask` or channel broadcast).
-            if (isMessage && (!matchesEndpoint(ev, f.ep) || !effect.params.length
-                    || host.isOwnNick(effect.params[0])))
-                continue;
+            if (cmd == "INVITE" && !f.bodySent) continue;
+            effect.afterBody = f.bodySent;
+            // Normally only our verified endpoint's public messages count.
+            // A mutation may name a separately verified public effect.
+            if (isMessage) {
+                if (!effect.params.length || host.isOwnNick(effect.params[0])) continue;
+                if (!matchesEndpoint(ev, f.ep)
+                        && !(f.spec.mutating && f.bodySent && f.spec.matchEffectMessage !is null
+                            && f.spec.matchEffectMessage(effect))) continue;
+            }
             size_t bytes = ServiceEffect.sizeof + effect.command.length
                 + effect.prefix.length + effect.msgid.length;
             foreach (p; effect.params) bytes += p.length + string.sizeof;
@@ -1811,12 +2321,18 @@ final class ServicesTransport {
     private void resetEpochState(string epoch) {
         invalidateCapabilities();
         stateEpoch = epoch;
+        latestJoinRefusal = ServicesJoinRefusal.init;
+        refusedJoinClaimed = false;
+        facts = null;
+        paceFullAt = floodedUntil = 0;
+        pacedServer = "";
         foreach (ref s; slots) {
             s.pin = PinState.unknown;
             s.endpoint = ServicesEndpoint.init;
             s.authAmbiguous = false;
             // A new socket carries no late replies of the old one.
             s.late = LateQuarantine.init;
+            s.heardOut = false;
         }
         queue = null;
         // Fail outstanding probes so every waiter (a request still being
@@ -1866,6 +2382,13 @@ final class ServicesTransport {
             if (state == PinState.absent) return then(false, "service_absent", ServicesEndpoint.init);
             if (state != PinState.verified) return then(false, state == PinState.unpinned
                 ? "untrusted_endpoint" : "pin_mismatch", ServicesEndpoint.init);
+            // All Atheme services are one program: what one of them answered counts for the rest.
+            foreach (ref other; slots)
+                if (other.pin == PinState.verified && icmp(other.endpoint.server, w.server) == 0
+                        && servicesFamily(other.endpoint.version_) == ServicesFamily.atheme) {
+                    slots[id].endpoint.version_ = other.endpoint.version_;
+                    return then(true, "", slots[id].endpoint);
+                }
             const ep = slots[id].endpoint;
             requestVersion(ep, txn.capAt, (string version_) {
                 // Cache the version only for the same epoch and the very
@@ -1895,7 +2418,7 @@ final class ServicesTransport {
         if (host.nowMs() >= txn.capAt)
             return done(false, "request_expired", ServicesEndpoint.init);
         if (service == txn.ep.service) return done(true, "", txn.ep);
-        if (!peerAllowed(txn.ep.service, service))
+        if (!peerAllowed(txn.ep.service, service, txn.req.action))
             return done(false, "peer_not_allowed", ServicesEndpoint.init);
         const cfg = host.servicesConfig();
         auto slot = &slots[service];
@@ -1924,8 +2447,9 @@ final class ServicesTransport {
             txn.frameIncomplete = true;
             done(f);
         }
-        if (!peerAllowed(txn.ep.service, peer)) return refuse("peer_not_allowed");
-        if (spec.kind != ServiceFrameKind.ordinary) return refuse("peer_not_allowed");
+        if (!peerAllowed(txn.ep.service, peer, txn.req.action)) return refuse("peer_not_allowed");
+        if (spec.kind != ServiceFrameKind.ordinary || txn.ep.service == ServiceId.memoServ && spec.mutating)
+            return refuse("peer_not_allowed");
         const cfg = host.servicesConfig();
         foreach (b; spec.bodies)
             if (sensitiveServiceMessage(SERVICE_DEFAULT_NICKS[peer], b, cfg))
@@ -1938,9 +2462,8 @@ final class ServicesTransport {
             foreach (body; spec.bodies)
                 if (body != "HELP" && !(body.length > 5 && body[0 .. 5] == "HELP "))
                     helpOnly = false;
-            const primary = anopeCandidateRelease(txn.ep.version_);
-            if (!helpOnly && (primary == AnopeRelease.unknown
-                    || anopeCandidateRelease(ep.version_) != primary))
+            const primary = servicesFamily(txn.ep.version_);
+            if (!helpOnly && (primary == ServicesFamily.unknown || servicesFamily(ep.version_) != primary))
                 return refuse("adapter_unavailable");
             startFrame(txn, ep, spec, done);
         });
@@ -2010,8 +2533,10 @@ final class ServicesTransport {
         }
         if (!affected) return;
         invalidateCapabilities();
+        facts = null;
         slots[id].pin = PinState.unknown;
         slots[id].endpoint = ServicesEndpoint.init;
+        slots[id].heardOut = false;
         if (auto txn = slots[id].txn) cancelTransaction(txn, "service_changed");
     }
 
@@ -2033,14 +2558,21 @@ final class ServicesTransport {
         f.startToken = fenceToken();
         f.endToken = fenceToken();
         f.deadlineMs = f.frame.dispatchedAtMs + (spec.kind == ServiceFrameKind.asyncAuth
-            ? SERVICES_ASYNC_DEADLINE_MS : SERVICES_ORDINARY_DEADLINE_MS);
+            ? SERVICES_ASYNC_DEADLINE_MS : SERVICES_ORDINARY_DEADLINE_MS)
+            + paceDelay(ep.server, spec.bodies.length + 2, f.frame.dispatchedAtMs);
         if (f.deadlineMs > txn.capAt) f.deadlineMs = txn.capAt;
         txn.frameState = f;
         string reason;
         if (!spec.bodies.length || spec.bodies.length > SERVICES_FRAME_MAX_BODIES) reason = "invalid_command";
         if (spec.mutating && spec.bodies.length != 1) reason = "invalid_command";
         foreach (b; spec.bodies) if (!fitsTo(ep, b)) reason = "invalid_command";
-        if (!reason.length && !enqueue(fenceLine(ep, f.startToken), txn, false, f.deadlineMs))
+        // Atheme counts every line it gets, so the start fence is saved when no
+        // older reply can arrive.
+        auto slot = &slots[ep.service];
+        const heardOut = slot.heardOut && servicesFamily(ep.version_) == ServicesFamily.atheme;
+        slot.heardOut = false;
+        if (!reason.length && !(heardOut ? openFrame(f)
+                : enqueue(fenceLine(ep, f.startToken), txn, false, f.deadlineMs, ep.server)))
             reason = "queue_full";
         if (reason.length) {
             closeFrame(f, ServiceFrameOutcome.unavailable, reason);
@@ -2064,10 +2596,22 @@ final class ServicesTransport {
         }
     }
 
-    private bool enqueue(string line, ServicesTransaction txn, bool isBody, long deadline) {
+    private bool enqueue(string line, ServicesTransaction txn, bool isBody, long deadline, string server) {
         if (queue.length >= SERVICES_QUEUE_MAX) return false;
-        queue ~= QueuedLine(line, stateEpoch, deadline, txn, isBody);
+        queue ~= QueuedLine(line, stateEpoch, deadline, txn, isBody, server);
         return true;
+    }
+
+    /// Everything after this point on the service belongs to the frame: its
+    /// commands and the end fence. False when the queue is full.
+    private bool openFrame(PendingFrame* f) {
+        f.frame.startFenced = true;
+        f.phase = FramePhase.collecting;
+        foreach (b; f.spec.bodies) {
+            if (!enqueue("PRIVMSG " ~ f.frame.target ~ " :" ~ b, f.txn, true, f.deadlineMs, f.ep.server)) return false;
+            f.unechoed ~= b;
+        }
+        return enqueue(fenceLine(f.ep, f.endToken), f.txn, false, f.deadlineMs, f.ep.server);
     }
 
     private void fenceObserved(ref IRCRawEvent ev, string token) {
@@ -2092,20 +2636,8 @@ final class ServicesTransport {
                 // Services answer in order: everything of an older frame on
                 // this service came before this fence.
                 slots[f.ep.service].late = LateQuarantine.init;
-                f.frame.startFenced = true;
-                f.phase = FramePhase.collecting;
-                foreach (b; f.spec.bodies) {
-                    if (!enqueue("PRIVMSG " ~ f.frame.target ~ " :" ~ b, txn, true, f.deadlineMs)) {
-                        closeFrame(f, ServiceFrameOutcome.unavailable, "queue_full");
-                        return;
-                    }
-                    f.unechoed ~= b;
-                }
-                if (!enqueue(fenceLine(f.ep, f.endToken), txn, false, f.deadlineMs)) {
-                    closeFrame(f, ServiceFrameOutcome.unavailable, "queue_full");
-                    return;
-                }
-                host.wake();
+                if (openFrame(f)) host.wake();
+                else closeFrame(f, ServiceFrameOutcome.unavailable, "queue_full");
             } else {
                 f.frame.endFenced = true;
                 if (f.spec.kind != ServiceFrameKind.ordinary && f.spec.terminal !is null) {
@@ -2212,9 +2744,11 @@ final class ServicesTransport {
         // Replies we could not place keep the frame from confirming anything.
         if (f.unresolved.length) f.frame.ambiguous = true;
         f.unresolved = null;
-        if (outcome == ServiceFrameOutcome.completed && !f.frame.truncated && !f.frame.ambiguous)
+        if (outcome == ServiceFrameOutcome.completed && !f.frame.truncated && !f.frame.ambiguous) {
             ++txn.framesCompleted;
-        else txn.frameIncomplete = true;
+            slots[f.ep.service].heardOut = f.spec.kind == ServiceFrameKind.ordinary
+                && servicesFamily(f.ep.version_) == ServicesFamily.atheme;
+        } else txn.frameIncomplete = true;
         if (outcome != ServiceFrameOutcome.completed) quarantineLate(f);
         // Drop this frame's unwritten lines (fences, bodies).
         QueuedLine[] keep;
@@ -2329,7 +2863,7 @@ final class ServicesTransport {
         p.deadlineMs = deadline;
         p.result.nick = nick;
         p.waiters ~= done;
-        if (!enqueue("WHOIS " ~ nick, null, false, deadline)) {
+        if (!enqueue("WHOIS " ~ nick, null, false, deadline, "")) {
             done(ServicesWhois.init);
             return;
         }
@@ -2400,9 +2934,10 @@ final class ServicesTransport {
                 p.waiters ~= done;
                 return;
             }
-        long deadline = host.nowMs() + SERVICES_VERSION_WAIT_MS;
+        const now = host.nowMs();
+        long deadline = now + SERVICES_VERSION_WAIT_MS + paceDelay(ep.server, 1, now);
         if (notAfter > 0 && deadline > notAfter) deadline = notAfter;
-        if (!enqueue("PRIVMSG " ~ ep.target() ~ " :\x01VERSION\x01", null, false, deadline)) {
+        if (!enqueue("PRIVMSG " ~ ep.target() ~ " :\x01VERSION\x01", null, false, deadline, ep.server)) {
             done("");
             return;
         }
@@ -2428,6 +2963,8 @@ final class ServicesTransport {
     private void finishVersion(size_t i, string version_) {
         auto probe = versionProbes[i];
         versionProbes = versionProbes[0 .. i] ~ versionProbes[i + 1 .. $];
+        if (servicesFamily(version_) == ServicesFamily.atheme)
+            pacedServer = probe.endpoint.server;
         foreach (w; probe.waiters) {
             try w(version_);
             catch (Exception) {}
@@ -2530,17 +3067,24 @@ final class ServicesTransport {
         if (txn.finished) return;
         txn.finished = true;
         txn.servicesHelp = null;
+        const discardQueued = txn.frameState !is null || txn.liveState !is null || txn.assistedJoinQueued;
+        txn.liveState = null;
         if (auto f = txn.frameState) {
             // Finished (cancelled, or answered by its adapter) mid-frame:
             // late replies of a command already sent stay private.
             quarantineLate(f);
             txn.frameState = null;
-            QueuedLine[] keep;
-            foreach (q; queue) if (q.txn !is txn) keep ~= q;
-            queue = keep;
+        }
+        if (discardQueued) dropQueued(txn);
+        if (txn.finishHook !is null) {
+            try txn.finishHook(r.status);
+            catch (Exception) {}
         }
         foreach (ref s; slots)
-            if (s.txn is txn) s.txn = null;
+            if (s.txn is txn) {
+                s.txn = null;
+                s.heardOut = false;
+            }
         remember(r);
         host.markerChanged();
         deliverSafely(txn.deliver, r);
@@ -2550,7 +3094,8 @@ final class ServicesTransport {
         if (txn.finished) return;
         // A command that may have reached services is uncertain, never stale.
         txn.frameIncomplete = true;
-        txn.complete(txn.bodiesWritten ? ServiceStatus.unconfirmed : ServiceStatus.stale, reason);
+        const sent = txn.moderation ? txn.mutationSent : txn.bodiesWritten;
+        txn.complete(sent ? ServiceStatus.unconfirmed : ServiceStatus.stale, reason);
     }
 
     private void cancelAll(string reason) {
@@ -2631,14 +3176,25 @@ bool isFenceReply(string text, out string token) @safe pure nothrow {
 }
 
 /// Secondary-service edges a transaction may add (`frameOn`): HostServ →
-/// NickServ (own vhost via INFO), BotServ → ChanServ (channel policy) and
-/// ChanServ → BotServ (the assigned bot that relays TOPIC). A peer lock is
+/// NickServ (own vhost INFO), MemoServ → NickServ (CHECK/CANCEL recipient
+/// identity), BotServ → ChanServ (channel policy) and ChanServ → BotServ
+/// (assigned bot INFO). A peer lock is
 /// taken without waiting — a busy peer refuses the frame at once — so two
 /// transactions holding each other's primary can never wait on each other.
-bool peerAllowed(ServiceId primary, ServiceId peer) @safe pure nothrow @nogc {
+bool peerAllowed(ServiceId primary, ServiceId peer, ServiceAction action) @safe pure nothrow @nogc {
     return (primary == ServiceId.hostServ && peer == ServiceId.nickServ)
+        || (primary == ServiceId.memoServ && peer == ServiceId.nickServ
+            && (action == ServiceAction.memoCheck || action == ServiceAction.memoCancel))
         || (primary == ServiceId.botServ && peer == ServiceId.chanServ)
         || (primary == ServiceId.chanServ && peer == ServiceId.botServ);
+}
+
+/// Atheme's own words when it starts or keeps ignoring a user (`flood_msgs`, OperServ IGNORE).
+private bool isFloodNotice(string plain) @safe pure nothrow @nogc {
+    foreach (start; ["You have triggered services flood protection.",
+            "You are on services ignore. You may not use any service."])
+        if (plain.length >= start.length && plain[0 .. start.length] == start) return true;
+    return false;
 }
 
 /// One line of NickServ text is an authentication command whose verdict
@@ -2657,7 +3213,7 @@ bool isLegacyAuthCommand(string text) @safe pure nothrow {
     foreach (k, c; plain[i .. j]) buf[k] = toUpper(c);
     switch (buf[0 .. j - i]) {
         case "IDENTIFY": case "ID": case "LOGIN": case "GROUP": case "RECOVER": case "GHOST":
-        case "RELEASE": case "REGISTER": case "CONFIRM":
+        case "RELEASE": case "REGISTER": case "CONFIRM": case "REGAIN": case "VERIFY":
             return true;
         default:
             return false;
@@ -2672,7 +3228,7 @@ private string[] removeValue(string[] list, string value) @safe pure nothrow {
 
 private bool isEffectCommand(string cmd) @safe pure nothrow {
     switch (cmd) {
-        case "TOPIC": case "MODE": case "KICK": case "NICK": case "CHGHOST":
+        case "TOPIC": case "MODE": case "KICK": case "NICK": case "CHGHOST": case "INVITE":
         case "332": case "333": case "396":
             return true;
         default:
@@ -2908,6 +3464,8 @@ private final class LedgerHost : ServicesHost {
     void markerChanged() {}
     void adoptOwnAccount(string) {}
     bool ownChannelStatus(string, out string p) { return false; }
+    bool channelMember(string, string, out string p) { return false; }
+    bool clientBanListPending(string) { return false; }
     bool managedNetwork() { return false; }
 }
 

@@ -5813,6 +5813,61 @@ private bool modeConsumesParam(char m, bool adding, string chanModes, string pre
     return false;
 }
 
+/// Retain the lock and all other well-formed mode arguments, never the key.
+private void redactChannelKey(ref IRCRawEvent event, string channelTypes, string chanModes, string prefix) {
+    if ((event.command != "MODE" && event.command != "324") || !event.paramsJson.canFind('k')) return;
+    auto params = event.getParams();
+    const channelIndex = event.command == "324" ? 1 : 0;
+    const modeIndex = channelIndex + 1;
+    if (params.length <= modeIndex || !params[channelIndex].length
+            || channelTypes.indexOf(params[channelIndex][0]) < 0 || !params[modeIndex].canFind('k')) return;
+
+    size_t arg = modeIndex + 1;
+    bool adding = true;
+    bool changed, ambiguous;
+    foreach (ch; params[modeIndex]) {
+        if (ch == '+') { adding = true; continue; }
+        if (ch == '-') { adding = false; continue; }
+        if (!modeConsumesParam(ch, adding, chanModes, prefix)) {
+            if (ch == 'k' && adding) ambiguous = true;
+            continue;
+        }
+        if (arg == params.length) { ambiguous = true; break; }
+        if (ch == 'k' && params[arg] != "*") {
+            params[arg] = "*";
+            changed = true;
+        }
+        ++arg;
+    }
+    // If the negotiated grammar can't locate every argument, don't guess
+    // which unknown argument is a key. Keep the mode letters for display.
+    if (ambiguous || arg != params.length) {
+        foreach (ref p; params[modeIndex + 1 .. $]) {
+            if (p == "*") continue;
+            p = "*";
+            changed = true;
+        }
+    }
+    if (!changed) return;
+    event.setParams(params);
+    if (event.hasTrailingParam && params.length > modeIndex + 1) event.text = params[$ - 1];
+}
+
+@("channel key redaction keeps non-key MODE arguments and removes trailing key text")
+unittest {
+    import ircfiber.irc.parser : parseIRCLineNamed;
+    auto mode = parseIRCLineNamed(":op!u@host MODE #room -k+o old-fixture-key alice", "fixture", "nid");
+    redactChannelKey(mode, "#&", "beI,k,l,imnpst", "(ov)@+");
+    assert(mode.getParams() == ["#room", "-k+o", "*", "alice"]);
+    assert(!mode.toCompactJson().toString().canFind("old-fixture-key"));
+    auto numeric = parseIRCLineNamed(":server 324 me #room +ntk :new-fixture-key", "fixture", "nid");
+    redactChannelKey(numeric, "#&", "beI,k,l,imnpst", "(ov)@+");
+    assert(numeric.getParams() == ["me", "#room", "+ntk", "*"] && numeric.text == "*");
+    auto ambiguous = parseIRCLineNamed(":server MODE #room +Xk unknown-fixture-key extra", "fixture", "nid");
+    redactChannelKey(ambiguous, "#&", "beI,k,l,imnpst", "(ov)@+");
+    assert(ambiguous.getParams() == ["#room", "+Xk", "*", "*"]);
+}
+
 @("modeConsumesParam follows PREFIX then CHANMODES groups")
 unittest {
     assert(modeConsumesParam('o', true, "b,k,l,imnpst", "(ov)@+"));
@@ -6049,7 +6104,17 @@ private final class ConnectionServicesHost : ServicesHost {
     }
 
     bool ownChannelStatus(string channel, out string prefixes) {
-        return c.ownChannelStatus(channel, prefixes);
+        return c.channelMember(channel, c.sessionNick, prefixes);
+    }
+
+    bool channelMember(string channel, string nick, out string prefixes) {
+        return c.channelMember(channel, nick, prefixes);
+    }
+
+    bool clientBanListPending(string channel) {
+        foreach (read; c.optionalReads)
+            if (read.sentAtMs && read.terminator == "368" && c.sameNick(read.target, channel)) return true;
+        return false;
     }
 
     /// The Fiber-managed network (services accounts are provisioned by the gateway).
@@ -7878,6 +7943,11 @@ final class PersistentIRCClient {
         bool[string]        automaticJoinLines;
         alias PendingChannelIntent = SessionSnapshot.ChannelIntentState;
         PendingChannelIntent[string] pendingJoinIntent, pendingPartIntent;
+        /// JOINs that left behind a PART whose echo had not arrived. They
+        /// become pending when that PART is confirmed: until then the channel
+        /// may still be joined, where the server ignores a JOIN.
+        static struct JoinBehindPart { PendingChannelIntent intent; long sentAtMs; }
+        JoinBehindPart[string] joinsBehindPart;
         bool writingAutomaticJoin;
         bool queuingInitialJoins;
         bool[string] initialAutomaticJoins;
@@ -9872,6 +9942,7 @@ final class PersistentIRCClient {
         targetedJoinRetries = null;
         pendingJoinIntent = null;
         pendingPartIntent = null;
+        joinsBehindPart = null;
         confirmedMembership = null;
         firstNamesPending = null;
         initialJoinPending = false;
@@ -10103,7 +10174,7 @@ final class PersistentIRCClient {
     }
 
     /// Records the targets of an outgoing `JOIN <chans>[ <keys>]`.
-    private void recordPendingJoins(string argstr, bool explicitCommand = true) nothrow {
+    private void recordPendingJoins(string argstr, bool explicitCommand = true, bool fromServices = false) nothrow {
         try {
             auto targets = argstr.strip();
             auto sp = targets.indexOf(' ');
@@ -10111,8 +10182,15 @@ final class PersistentIRCClient {
             foreach (raw; targets.split(",")) {
                 auto chan = normalizeChannelName(raw.strip());
                 if (chan.length == 0) continue;
-                if (foldNick(chan) in confirmedMembership) continue;
+                if (!fromServices && services !is null) services.noteJoinAttempt(chan);
                 const key = channelIntentKey(chan);
+                if (key in pendingPartIntent
+                        && (key in joinsBehindPart || joinsBehindPart.length < MAX_PENDING_JOINS)) {
+                    const earlier = key in joinsBehindPart;
+                    joinsBehindPart[key] = JoinBehindPart(channelIntent(chan,
+                        explicitCommand || (earlier && earlier.intent.explicitCommand)), unixMsNow());
+                }
+                if (foldNick(chan) in confirmedMembership) continue;
                 if (joinsAwaitingConfirm.canFind!(c => nicksEqualMapped(c, chan, casemapping()))) {
                     // A later explicit retry supersedes earlier automatic work.
                     if (explicitCommand) pendingJoinIntent[key] = channelIntent(chan, true);
@@ -10123,6 +10201,32 @@ final class PersistentIRCClient {
                 pendingJoinIntent[key] = channelIntent(chan, explicitCommand);
             }
         } catch (Exception) {}
+    }
+
+    /// The server refused a PART, so a JOIN sent behind it has no confirmed
+    /// departure to wait for and a later removal must not revive it.
+    private void forgetRefusedPart(ref IRCRawEvent event) {
+        const params = event.getParams();
+        if (params.length < 2 || state != ConnectionState.connected || replayedLine(event)
+                || !sameNick(params[0], sessionNick)) return;
+        const key = channelIntentKey(params[1]);
+        pendingPartIntent.remove(key);
+        joinsBehindPart.remove(key);
+    }
+
+    /// Our PART is confirmed, so the JOIN sent right behind it now awaits its
+    /// own answer. `unchanged`: nothing but this PART altered the channel's
+    /// intent since that JOIN left; a user's newer choice must still win.
+    private void awaitJoinBehindPart(string chan, JoinBehindPart join, bool unchanged) {
+        if (unixMsNow() - join.sentAtMs > JOIN_CONFIRM_SWEEP_MS) return;
+        const mapping = casemapping();
+        if (!joinsAwaitingConfirm.canFind!(c => nicksEqualMapped(c, chan, mapping))) {
+            if (joinsAwaitingConfirm.length >= MAX_PENDING_JOINS) return;
+            joinsAwaitingConfirm ~= chan;
+        }
+        pendingJoinIntent[channelIntentKey(chan)] = unchanged
+            ? channelIntent(chan, join.intent.explicitCommand) : join.intent;
+        if (state == ConnectionState.connected) scheduleJoinConfirmSweep();
     }
 
     /// Drops a channel from the pending set — it either joined or the server
@@ -14440,6 +14544,7 @@ private void processEvents() {
             if (nicksEqualMapped(c, oldN, mapping)) c = newN;
         moveKey(pendingJoinIntent, channelIntentKey(oldN), channelIntentKey(newN));
         moveKey(pendingPartIntent, channelIntentKey(oldN), channelIntentKey(newN));
+        moveKey(joinsBehindPart, channelIntentKey(oldN), channelIntentKey(newN));
         moveKey(firstNamesPending, channelIntentKey(oldN), channelIntentKey(newN));
         // An unsent automatic batch must follow the rename too. Typed
         // commands retain their original wire text and ownership.
@@ -14797,6 +14902,10 @@ private void processEvents() {
         // probes and private own echoes never reach CTCP handling, buffers,
         // history, persistence or bouncers.
         if (services.intercept(event, fiberHistorical(event))) return;
+        // Services may need the live value to verify a private operation, but
+        // neither a live event nor IRCd history replay can publish that key.
+        if (event.command == "MODE" || event.command == "324")
+            redactChannelKey(event, channelTypes(), isupportMap.get("CHANMODES", "b,k,l,imnpst"), isupportMap.get("PREFIX", ""));
         // The retained FIFO precedes the loss boundary. Keep complete chat
         // as real history, but never promote its stale state/auth/batch facts
         // into the uncertain current session or reconstruct a partial batch.
@@ -14901,6 +15010,8 @@ private void processEvents() {
                         if (foldNick(chan) !in confirmedMembership && !replayedLine(event))
                             firstNamesPending[channelIntentKey(chan)] = true;
                         confirmedMembership[foldNick(chan)] = true;
+                        if (!replayedLine(event) && !fiberHistorical(event))
+                            services.noteJoined(chan);
                         // Confirmed: the throttle retry must not re-ask.
                         clearPendingJoin(chan);
                         removeChannelIntent(joinCapacityDenials, chan);
@@ -15040,7 +15151,17 @@ private void processEvents() {
                 auto params = event.getParams();
                 if (params.length > 0) {
                     auto chan = normalizeChannelName(params[0]);
+                    JoinBehindPart rejoin;
+                    bool rejoinUnchanged;
                     if (sameNick(event.nick, sessionNick)) {
+                        const key = channelIntentKey(chan);
+                        if (auto behind = key in joinsBehindPart)
+                            if (!replayedLine(event)) {
+                                rejoin = *behind;
+                                rejoinUnchanged = rejoin.intent
+                                    == channelIntent(chan, rejoin.intent.explicitCommand);
+                                joinsBehindPart.remove(key);
+                            }
                         captureChannelIntent(event, chan, false, true);
                         forgetMemberFlaps(chan);
                         channelState.remove(chan);
@@ -15071,6 +15192,7 @@ private void processEvents() {
                         }
                     }
                     bncAutomationOnPart(event, chan);
+                    if (rejoin.sentAtMs) awaitJoinBehindPart(chan, rejoin, rejoinUnchanged);
                     logJsonMap("debug", "protocol",
                         "PART",
                         ["network": config.name,
@@ -15088,6 +15210,7 @@ private void processEvents() {
                     auto targetNick = params[1];
                     if (sameNick(targetNick, sessionNick)) {
                         captureChannelIntent(event, chan);
+                        joinsBehindPart.remove(channelIntentKey(chan));
                         forgetMemberFlaps(chan);
                         channelState.remove(chan);
                         confirmedMembership.remove(foldNick(chan));
@@ -15249,7 +15372,12 @@ private void processEvents() {
                     bncAutomationOnJoinRefused(event, badPs);
                     break;
                 }
+            case "442": // ERR_NOTONCHANNEL
+                forgetRefusedPart(event);
+                break;
             case "403": // ERR_NOSUCHCHANNEL
+                forgetRefusedPart(event);
+                goto case;
             case "437": // ERR_UNAVAILRESOURCE (channel target only)
             case "470": // ERR_LINKCHANNEL — retire the requested channel, not its destination
             case "471": // ERR_CHANNELISFULL
@@ -15262,8 +15390,11 @@ private void processEvents() {
             case "489": { // ERR_SECUREONLYCHAN
                 auto ps = event.getParams();
                 bncAutomationOnJoinRefused(event, ps);
-                if (ps.length > 1 && retireRefusedJoin(ps[1], event))
+                if (ps.length > 1 && retireRefusedJoin(ps[1], event)) {
+                    if (liveJoinNumeric(event, ps))
+                        services.noteRefusedJoin(normalizeChannelName(ps[1]), event.command);
                     event.persistChannelIntent = true;
+                }
                 break;
             }
 
@@ -16693,7 +16824,7 @@ private void processEvents() {
             noncriticalWriting = true;
             scope(exit) noncriticalWriting = false;
             try {
-                writeRaw(line);
+                writeRaw(line, AwaySource.manual, true);
                 chargeUserFlood(unixMsNow());
             }
             catch (Exception e) {
@@ -16778,8 +16909,8 @@ private void processEvents() {
         return true;
     }
 
-    /// Our live status prefixes on `channel` from the roster.
-    private bool ownChannelStatus(string channel, out string prefixes) {
+    /// Live status prefixes of `nick` on `channel` from the roster.
+    private bool channelMember(string channel, string nick, out string prefixes) {
         string[]* members = channel in channelUsers;
         if (members is null) members = normalizeChannelName(channel).toLower() in channelUsers;
         if (members is null) return false;
@@ -16788,7 +16919,7 @@ private void processEvents() {
             auto bare = stripNickPrefix(entry);
             const bang = bare.indexOf("!");
             if (bang > 0) bare = bare[0 .. bang];
-            if (!sameNick(bare, sessionNick)) continue;
+            if (!sameNick(bare, nick)) continue;
             found = true;
             foreach (c; nickPrefix(entry))
                 if (!prefixes.canFind(c)) prefixes ~= c;
@@ -18693,7 +18824,7 @@ private void processEvents() {
 
     /// Outgoing state changes start at admission to the actual transport,
     /// never when a command merely enters a queue.
-    private void noteRawWrite(string line, AwaySource source = AwaySource.manual) {
+    private void noteRawWrite(string line, AwaySource source = AwaySource.manual, bool fromServices = false) {
         import std.algorithm : splitter;
         auto commandLine = line;
         bool privateLabel, labeled;
@@ -18744,16 +18875,20 @@ private void processEvents() {
                 if (!privateLabel && !legacyPrivate) beginChannelList(args);
                 break;
             case "JOIN":
-                recordPendingJoins(args, !writingAutomaticJoin);
+                recordPendingJoins(args, !writingAutomaticJoin, fromServices);
                 if (state == ConnectionState.connected && joinsAwaitingConfirm.length)
                     scheduleJoinConfirmSweep();
                 break;
             case "PART":
                 const targetEnd = args.indexOf(' ');
                 const targets = targetEnd < 0 ? args : args[0 .. targetEnd];
-                foreach (raw; targets.split(","))
-                    if (raw.length && pendingPartIntent.length < MAX_PENDING_JOINS)
-                        pendingPartIntent[channelIntentKey(raw)] = channelIntent(raw, true);
+                foreach (raw; targets.split(",")) {
+                    if (!raw.length) continue;
+                    const key = channelIntentKey(raw);
+                    joinsBehindPart.remove(key); // This PART supersedes it.
+                    if (pendingPartIntent.length < MAX_PENDING_JOINS)
+                        pendingPartIntent[key] = channelIntent(raw, true);
+                }
                 break;
             case "WHO":
                 if (!labeled && !legacyPrivate) trackWho(commandLine, fromClient);
@@ -19021,8 +19156,10 @@ private void processEvents() {
         catch (Exception) {}
     }
 
-    private void writeRaw(string line, AwaySource source = AwaySource.manual) {
+    /// `fromServices`: the services transport's own line, which it already counted.
+    private void writeRaw(string line, AwaySource source = AwaySource.manual, bool fromServices = false) {
         if (isDalnet()) line = dalnetServiceLine(line);
+        if (!fromServices) services.noteOutgoing(line);
         // A popped paced read can fail before noteRawWrite starts its response
         // deadline. Retire it at the transport boundary on every failed write.
         scope (failure) forgetOptionalRead(line);
@@ -19043,7 +19180,7 @@ private void processEvents() {
         if (transportAlive) {
             const wasAway = isAway;
             const oldMessage = awayMessage;
-            noteRawWrite(line, source);
+            noteRawWrite(line, source, fromServices);
             try {
                 transportWrite(line);
                 if (isAway != wasAway || awayMessage != oldMessage) {
@@ -23719,6 +23856,83 @@ Ircv3Check[] ircv3ProtocolChecks(out string[] wire) {
         results ~= Ircv3Check("unknown raw-JOIN refusal carries internal persistence correlation to the consumer",
             persisted);
     }
+    foreach (numeric; ["473", "474", "475"]) {
+        NetworkConfig cfg;
+        cfg.nick = "me";
+        cfg.autoJoinChannels = ["#cycle", "#other"];
+        auto ch = EngineEventChannel.create();
+        auto client = new PersistentIRCClient(cfg, ch);
+        scope (exit) {
+            ++client.joinRetryEpoch;
+            client.transportClose();
+            historyPeers.remove(client);
+            ch.close();
+        }
+        const refusal = ":s " ~ numeric ~ " me #CYCLE :Cannot join channel";
+        size_t correlated() {
+            IRCRawEvent event;
+            size_t count;
+            // The channel stays open across replies. Never wait for another event.
+            while (ch.bufferFill && ch.tryConsumeOne(event, Duration.zero))
+                if (event.command == numeric && event.persistChannelIntent) ++count;
+            return count;
+        }
+        // Writes `lines` before any of their replies is processed.
+        string[] send(string[] lines...) {
+            const before = historyWrites(client).length;
+            foreach (line; lines) client.sendRaw(line, true);
+            return historyWrites(client)[before .. $];
+        }
+        void rejoined() {
+            client.processLine(":me!u@h JOIN #cycle");
+            historyWrites(client);
+            correlated();
+        }
+
+        rejoined();
+        const sent = send("PART #cycle", "JOIN #Cycle fixture-key");
+        results ~= Ircv3Check(numeric ~ " PART then JOIN keep wire order and stay unpending until the PART echo",
+            sent == ["PART #cycle", "JOIN #Cycle fixture-key"] && !client.joinsAwaitingConfirm.length);
+        client.processLine(":me!u@h PART #cycle");
+        results ~= Ircv3Check(numeric ~ " the PART echo makes the JOIN behind it pending",
+            client.joinsAwaitingConfirm == ["#cycle"] && !client.joinsBehindPart.length);
+        client.processLine(refusal);
+        client.processLine(refusal);
+        results ~= Ircv3Check(numeric ~ " refusal after an immediate rejoin correlates exactly once",
+            correlated() == 1 && !client.joinsAwaitingConfirm.length
+            && client.config.autoJoinChannels == ["#other"]
+            && client.config.partedChannels == ["#cycle"]);
+
+        rejoined();
+        send("PART #cycle", "JOIN #cycle");
+        client.processLine(":me!u@h PART #cycle");
+        client.processLine(":me!u@h JOIN #cycle");
+        results ~= Ircv3Check(numeric ~ " an accepted immediate rejoin stays saved with nothing pending",
+            !client.joinsAwaitingConfirm.length && !client.pendingJoinIntent.length
+            && client.config.autoJoinChannels.canFind("#cycle") && !client.config.partedChannels.length);
+
+        correlated();
+        send("JOIN #cycle");
+        client.processLine(refusal);
+        results ~= Ircv3Check(numeric ~ " a redundant JOIN to a joined channel is never pending",
+            correlated() == 0 && !client.joinsAwaitingConfirm.length && !client.joinsBehindPart.length
+            && client.config.autoJoinChannels.canFind("#cycle"));
+
+        send("PART #cycle", "JOIN #cycle");
+        client.processLine(":s 442 me #cycle :You're not on that channel");
+        client.processLine(refusal);
+        client.processLine(":me!u@h PART #cycle");
+        client.processLine(refusal);
+        results ~= Ircv3Check(numeric ~ " a refused PART leaves no JOIN for a later removal to revive",
+            correlated() == 0 && !client.joinsAwaitingConfirm.length && !client.pendingPartIntent.length);
+
+        rejoined();
+        send("PART #cycle", "JOIN #cycle", "PART #cycle");
+        client.processLine(":me!u@h PART #cycle");
+        client.processLine(refusal);
+        results ~= Ircv3Check(numeric ~ " a newer PART supersedes the JOIN before it",
+            correlated() == 0 && !client.joinsAwaitingConfirm.length);
+    }
     {
         NetworkConfig cfg;
         cfg.nick = "me";
@@ -26743,6 +26957,9 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
     import ircfiber.services.config : ServicePin, ServiceId, ServicesProvider;
     import ircfiber.services.protocol : ServiceAction, ServiceStatus;
     import ircfiber.irc.services_channel : registerChannelServicesOperations;
+    import ircfiber.irc.services_identity : registerIdentityServicesOperations;
+    import ircfiber.irc.services_join_assist : registerJoinAssistOperations;
+    import ircfiber.irc.services_moderation : registerModerationOperations;
 
     ServicesWireCheck[] results;
     void check(string name, bool passed) {
@@ -26755,13 +26972,33 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
     int pings;
     bool candidateMode;
     bool compatibleTopic;
+    enum memoService = "PRIVMSG MemoServ@services.test :";
+    enum channelService = "PRIVMSG ChanServ@services.test :";
+    enum memoBefore = "Nov 16 12:00:00 2026 UTC";
+    string memoTime = memoBefore;
+    string memoAfterCancel;
     enum netcraveVersion = "Anope-2.1.27-git (1947276) build #1, compiled Mon Sep 28 2026 08:19:33 UTC, flags DG -- InspIRCd 4+ -- enc_sha2";
+    string modRow;
     string respond(string line) {
+        if (line.startsWith("PING ifsvc")) return ":s PONG s :" ~ line[5 .. $] ~ "\r\n";
+        if (line == "WHOIS guest")
+            return ":s 311 me guest ~g guest.host * :Guest\r\n:s 318 me guest :End of /WHOIS list.\r\n";
+        if (line == "MODE #mod b")
+            return (modRow.length ? ":s 367 me #mod " ~ modRow ~ "\r\n" : "") ~ ":s 368 me #mod :End of channel ban list\r\n";
+        if (line == "MODE #mod +b *!*@guest.host") {
+            modRow = "*!*@guest.host me!~m@host.a 1700000500";
+            return ":me!~m@host.a " ~ line ~ "\r\n";
+        }
+        if (line.startsWith("MODE #mod +v") || line.startsWith("KICK #mod "))
+            return ":me!~m@host.a " ~ line ~ "\r\n";
         if (line.startsWith("WHOIS ")) {
             const nick = line[6 .. $];
             if (candidateMode && nick == "ChanServ")
                 return ":s 311 me ChanServ services services.test * :Channel Services\r\n"
                     ~ ":s 312 me ChanServ services.test :Anope\r\n:s 318 me ChanServ :End of /WHOIS list.\r\n";
+            if (candidateMode && nick == "MemoServ")
+                return ":s 311 me MemoServ services services.test * :Memo Services\r\n"
+                    ~ ":s 312 me MemoServ services.test :Anope\r\n:s 318 me MemoServ :End of /WHOIS list.\r\n";
             if (nick == "NickServ")
                 return ":s 311 me NickServ services services.test * :Nickname Services\r\n"
                     ~ ":s 312 me NickServ services.test :Anope\r\n:s 318 me NickServ :End of /WHOIS list.\r\n";
@@ -26770,9 +27007,31 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
                     ~ ":s 318 me me :End of /WHOIS list.\r\n";
             return ":s 401 me " ~ nick ~ " :No such nick\r\n:s 318 me " ~ nick ~ " :End of /WHOIS list.\r\n";
         }
-        if (candidateMode && line.startsWith("PRIVMSG ChanServ@services.test :")) {
+        if (candidateMode) {
+            if (line == "JOIN #assist") return ":s 475 me #assist :Cannot join channel (+k)\r\n";
+            if (line == "JOIN #assist socket-key-canary")
+                return ":me!~m@host.a JOIN #assist\r\n";
+            if (line == "PART #assist") return ":me!~m@host.a PART #assist\r\n";
+            if (line.startsWith(memoService)) {
+                enum prefix = ":MemoServ!services@services.test NOTICE me :";
+                const body = line[memoService.length .. $];
+                if (body == "\x01VERSION\x01") return prefix ~ "\x01VERSION " ~ netcraveVersion ~ "\x01\r\n";
+                if (body.startsWith("\x01PING ")) return prefix ~ body ~ "\r\n";
+                if (body == "HELP CHECK") return prefix ~ "Syntax: CHECK \x1fnick\x1f\r\n";
+                if (body == "HELP CANCEL") return prefix ~ "Syntax: CANCEL {\x1fnick\x1f | \x1fchannel\x1f}\r\n";
+                if (body == "CHECK bob")
+                    return prefix ~ (memoTime.length
+                        ? "The last memo you sent to bob (sent on " ~ memoTime ~ ") has not yet been read."
+                        : "Nick bob doesn't have a memo from you.") ~ "\r\n";
+                if (body == "CANCEL bob") {
+                    memoTime = memoAfterCancel;
+                    return prefix ~ "Last memo to \x02bob\x02 has been cancelled.\r\n";
+                }
+            }
+        }
+        if (candidateMode && line.startsWith(channelService)) {
             enum prefix = ":ChanServ!services@services.test NOTICE me :";
-            const body = line["PRIVMSG ChanServ@services.test :".length .. $];
+            const body = line[channelService.length .. $];
             if (body == "\x01VERSION\x01") return prefix ~ "\x01VERSION " ~ netcraveVersion ~ "\x01\r\n";
             if (body.startsWith("\x01PING ")) return prefix ~ body ~ "\r\n";
             if (body == "INFO #c")
@@ -26785,6 +27044,9 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
                 ? "Syntax: TOPIC channel [SET] [topic]" : "Syntax: TOPIC channel wrong-arguments") ~ "\r\n";
             if (body == "HELP SET KEEPTOPIC")
                 return prefix ~ "Syntax: SET KEEPTOPIC channel {ON | OFF}\r\n";
+            if (body == "HELP GETKEY") return prefix ~ "Syntax: GETKEY \x1fchannel\x1f\r\n";
+            if (body == "GETKEY #assist")
+                return prefix ~ "Key for channel \x02#assist\x02 is \x02socket-key-canary\x02.\r\n";
             const command = body.startsWith("HELP ") ? body[5 .. $]
                 : body.startsWith("STATUS ") ? "STATUS" : body.startsWith("LEVELS ") ? "LEVELS" : "FLAGS";
             return prefix ~ "Unknown command " ~ command ~ ". Type /msg ChanServ HELP for help.\r\n";
@@ -26792,16 +27054,20 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
         if (!line.startsWith(to)) return "";
         const body_ = line[to.length .. $];
         if (body_ == "\x01VERSION\x01")
-            return svc ~ "NOTICE me :\x01VERSION Anope-2.1.test services.test -- inspircd4\x01\r\n";
+            return svc ~ "NOTICE me :\x01VERSION "
+                ~ (candidateMode ? netcraveVersion : "Anope-2.1.test services.test -- inspircd4") ~ "\x01\r\n";
         if (body_.startsWith("\x01PING ")) {
-            // Every second fence closes a frame; services then say something
-            // unsolicited, which must stay ordinary traffic.
-            const closing = ++pings % 2 == 0;
+            // Inject a reminder only in the transport-only cases. Their
+            // disconnect can leave a start fence without any end fence.
+            const closing = !candidateMode && ++pings % 2 == 0;
             return svc ~ "NOTICE me :" ~ body_ ~ "\r\n"
                 ~ (closing ? svc ~ "NOTICE me :Unsolicited reminder\r\n" : "");
         }
         if (body_ == "INFO acct")
             return svc ~ "NOTICE me :\x02acct\x02 is me\r\n" ~ svc ~ "PRIVMSG me :Registered: today\r\n";
+        if (candidateMode && body_ == "INFO bob")
+            return svc ~ "NOTICE me :Information about nick \x02bob\x02:\r\n"
+                ~ svc ~ "NOTICE me :Account: bob (ID: 8)\r\n";
         return ""; // "INFO quiet": fences answered, command silently dropped
     }
 
@@ -26835,6 +27101,7 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
     cfg.services.pins[ServiceId.nickServ] = ServicePin("NickServ", "services", "services.test");
     cfg.services.pins[ServiceId.chanServ] = ServicePin("ChanServ", "services", "services.test");
     cfg.services.pins[ServiceId.botServ] = ServicePin("BotServ", "services", "services.test");
+    cfg.services.pins[ServiceId.memoServ] = ServicePin("MemoServ", "services", "services.test");
     auto c = new PersistentIRCClient(cfg, ch);
     auto op = new WireInfoOperation;
     registerServicesOperation(ServiceAction.accountInfo, op);
@@ -27043,6 +27310,113 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
         && results_[$ - 1].status != ServiceStatus.confirmed
         && got[incompatibleStart .. $].any!(l => l == "PRIVMSG ChanServ@services.test :HELP TOPIC")
         && !got[incompatibleStart .. $].any!(l => l == "PRIVMSG ChanServ@services.test :TOPIC #c SET candidate-forbidden"));
+
+    ServicesResult run(ServicesRequest req) {
+        c.executeServices(req, collect());
+        const until = unixMsNow() + 10_000;
+        while (unixMsNow() < until) {
+            foreach_reverse (ref result; results_)
+                if (result.requestId == req.requestId) return result;
+            pump(50);
+        }
+        return ServicesResult.init;
+    }
+
+    registerJoinAssistOperations();
+    enum joinParams = `{"channel":"#assist"}`;
+    c.processLine(":s 475 me #assist :No pending JOIN");
+    auto unsolicited = run(request(ServiceAction.channelJoinAssist, joinParams, "acct"));
+    check("unsolicited key denial offers no ticket on a real connection",
+        unsolicited.status == ServiceStatus.unavailable
+        && unsolicited.reasonCode == "recent_join_refusal_required");
+    c.sendRaw("JOIN #assist", true);
+    const deniedBy = unixMsNow() + 3_000;
+    while (unixMsNow() < deniedBy && !events.any!(e => e.command == "475" && e.text.canFind("(+k)")))
+        pump(25);
+    auto joinReview = run(request(ServiceAction.channelJoinAssist, joinParams, "acct"));
+    auto assist = request(ServiceAction.channelJoinWithKey, joinParams, "acct");
+    assist.expectedRevision = joinReview.revision;
+    auto joined = run(assist);
+    check("a server denial of a sent JOIN creates a ticket and only the socket sees GETKEY's key",
+        joinReview.status == ServiceStatus.confirmed && joined.status == ServiceStatus.confirmed
+        && joined.data["channel"].get!string == "#assist" && got.canFind("JOIN #assist socket-key-canary")
+        && c.confirmedMembership.byKey.canFind("#assist")
+        && !joined.toJson().toString().canFind("socket-key-canary")
+        && !events.any!(e => e.text.canFind("socket-key-canary"))
+        && !c.snapshotSession(true).outboundQueue.any!(l => l.canFind("socket-key-canary")));
+
+    size_t keyDenials() {
+        import std.algorithm : count;
+        return events.count!(e => e.command == "475" && e.text.canFind("(+k)"));
+    }
+    const denialsBefore = keyDenials();
+    c.sendRaw("PART #assist", true);
+    c.sendRaw("JOIN #assist", true);
+    const cycledBy = unixMsNow() + 3_000;
+    while (unixMsNow() < cycledBy && keyDenials() == denialsBefore) pump(25);
+    auto cycleReview = run(request(ServiceAction.channelJoinAssist, joinParams, "acct"));
+    check("a JOIN sent before its PART echo still gets a ticket for the server's denial",
+        keyDenials() == denialsBefore + 1 && cycleReview.status == ServiceStatus.confirmed
+        && cycleReview.revision.length && cycleReview.revision != joinReview.revision);
+
+    registerIdentityServicesOperations();
+    enum memoParams = `{"account":"bob"}`;
+    auto memo = run(request(ServiceAction.memoCheck, memoParams, "acct"));
+    check("CHECK verifies the recipient through NickServ and yields only account, unread and time",
+        memo.status == ServiceStatus.confirmed && memo.revision.length && !memo.details.length
+        && memo.data == Json(["kind": Json("memoCheck"), "account": Json("bob"), "unread": Json(true),
+            "sentAt": Json(memoBefore)]) && got.canFind(to ~ "INFO bob") && got.canFind(memoService ~ "CHECK bob"));
+    auto cancel = request(ServiceAction.memoCancel, memoParams, "acct");
+    cancel.expectedRevision = memo.revision;
+    memoTime = "Nov 16 12:00:01 2026 UTC";
+    const cancelStart = got.length;
+    auto refused = run(cancel);
+    check("a changed newest memo stales CANCEL before the command leaves",
+        refused.status == ServiceStatus.stale && !got[cancelStart .. $].canFind(memoService ~ "CANCEL bob"));
+
+    memoTime = memoBefore;
+    cancel = request(ServiceAction.memoCancel, memoParams, "acct");
+    cancel.expectedRevision = memo.revision;
+    auto cancelled = run(cancel);
+    check("memo cancellation needs the native acknowledgement and an empty CHECK read-back",
+        cancelled.status == ServiceStatus.confirmed && !cancelled.details.length
+        && cancelled.data["unread"].type == Json.Type.bool_ && !cancelled.data["unread"].get!bool
+        && got[cancelStart .. $].canFind(memoService ~ "CANCEL bob")
+        && !events.any!(e => e.nick == "MemoServ" && e.text.canFind("memo")));
+
+    memoTime = memoBefore;
+    memoAfterCancel = "Nov 16 12:00:01 2026 UTC";
+    memo = run(request(ServiceAction.memoCheck, memoParams, "acct"));
+    cancel = request(ServiceAction.memoCancel, memoParams, "acct");
+    cancel.expectedRevision = memo.revision;
+    auto ambiguous = run(cancel);
+    check("a newer CHECK answer after CANCEL does not prove the reviewed memo was removed",
+        ambiguous.status == ServiceStatus.unconfirmed && ambiguous.reasonCode == "readback_mismatch");
+
+    registerModerationOperations();
+    c.ackedCaps["multi-prefix"] = true;
+    c.isupportMap["PREFIX"] = "(qaohv)~&@%+";
+    c.isupportMap["CHANMODES"] = "Ibe,k,l,imnpst";
+    c.channelUsers["#mod"] = ["@me!~m@host.a", "guest!~g@guest.host"];
+    const modStart = got.length;
+    ServicesResult moderate(string operation, string extra) {
+        const base = `{"channel":"#mod","operation":"` ~ operation ~ `","targetNick":"guest"`;
+        auto review = run(request(ServiceAction.channelModerationReview, base ~ "}", "acct"));
+        auto apply = request(ServiceAction.channelModerationApply, base ~ extra ~ "}", "acct");
+        apply.expectedRevision = review.revision;
+        return run(apply);
+    }
+    auto voiced = moderate("rank", `,"rank":"v"`);
+    auto banned = moderate("ban", `,"subject":"host","durationSec":86400`);
+    auto kicked = moderate("kick", `,"reason":"out"`);
+    check("status, an exact ban and a kick run on the live socket and follow its roster",
+        voiced.status == ServiceStatus.confirmed && voiced.data["currentModes"].get!string == "v"
+        && banned.status == ServiceStatus.confirmed && banned.data["setAt"].get!long == 1_700_000_500
+        && kicked.status == ServiceStatus.confirmed
+        && got[modStart .. $].canFind("KICK #mod guest :out")
+        && !c.channelUsers["#mod"].any!(m => m.canFind("guest!")));
+    check("the engine's own fences and list reads never reach the client",
+        !events.any!(e => e.command == "PONG" || e.command == "367" || e.command == "368"));
 
     wire = got.dup;
     return results;
