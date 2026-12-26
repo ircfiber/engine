@@ -76,7 +76,8 @@ final class FakeHost : ServicesHost {
     bool sameNick(string a, string b) { return icmp(a, b) == 0; }
     ServicesActor actor() { return who; }
     ServicesConfig servicesConfig() { return cfg; }
-    string isupport(string) { return ""; }
+    string[string] tokens;
+    string isupport(string key) { return tokens.get(key, ""); }
     size_t lineLimit() { return 512; }
     size_t ownPrefixBytes() { return 30; }
     bool manualLinePending(string) { return false; }
@@ -91,7 +92,19 @@ final class FakeHost : ServicesHost {
     }
     void markerChanged() { ++markers; }
     void adoptOwnAccount(string a) { adopted = a; who = ServicesActor(ServicesActorState.account, a); }
-    bool ownChannelStatus(string, out string p) { p = "@"; return true; }
+    /// `#c` members with their prefix run; null keeps us an operator everywhere.
+    string[string] roster;
+    bool ownChannelStatus(string channel, out string p) {
+        if (roster !is null) return channelMember(channel, nick, p);
+        p = "@";
+        return true;
+    }
+    bool channelMember(string, string who, out string p) {
+        foreach (name, run; roster) if (icmp(name, who) == 0) { p = run; return true; }
+        return false;
+    }
+    bool clientList;
+    bool clientBanListPending(string) { return clientList; }
     bool managed;
     bool managedNetwork() { return managed; }
 }
@@ -2566,11 +2579,565 @@ void accountHubChecks() {
     }
 }
 
+void joinAssistChecks() {
+    import ircfiber.irc.services_join_assist : registerJoinAssistOperations;
+    registerJoinAssistOperations();
+    scope (exit) clearServicesOperations();
+
+    enum prefix = ":ChanServ!services@services.test ";
+    enum params = `{"channel":"#locked"}`;
+    auto r = Rig.make();
+    r.run(r.request(ServiceAction.channelJoinAssist, params));
+    r.verify("services.test", "services.test", "ChanServ");
+    ok("join assist needs a current server refusal", r.last.status == ServiceStatus.unavailable
+        && !r.host.written.any!(line => line.startsWith("JOIN ")));
+
+    void answerHelp(ref Rig rig) {
+        rig.verify("services.test", "services.test", "ChanServ");
+        rig.fenceReply(0, prefix);
+        rig.feed(prefix ~ "NOTICE me :Syntax: GETKEY \x1fchannel\x1f");
+        rig.fenceReply(1, prefix);
+    }
+    Rig reviewKey() {
+        auto rig = Rig.make();
+        rig.t.noteRefusedJoin("#locked", "475");
+        rig.run(rig.request(ServiceAction.channelJoinAssist, params));
+        answerHelp(rig);
+        return rig;
+    }
+    ServicesRequest startKey(ref Rig rig) {
+        auto q = rig.request(ServiceAction.channelJoinWithKey, params);
+        q.expectedRevision = rig.last.revision;
+        rig.host.written = null;
+        rig.run(q);
+        answerHelp(rig);
+        rig.fenceReply(2, prefix);
+        return q;
+    }
+    bool sentJoin(ref Rig rig) {
+        return rig.host.written.any!(line => line.startsWith("JOIN "));
+    }
+
+    r = reviewKey();
+    ok("a bad-key refusal reviews GETKEY, not UNBAN",
+        r.last.status == ServiceStatus.confirmed && r.last.revision.length
+        && r.last.capabilities["channelJoinWithKey"]["state"].get!string == "service_checked"
+        && r.last.capabilities["channelUnbanSelf"].type == Json.Type.undefined
+        && !r.host.written.any!(line => line.canFind(" :GETKEY #locked")));
+    auto join = startKey(r);
+    const claimed = r.feed(prefix ~ "NOTICE me :Key for channel \x02#locked\x02 is \x02private-canary\x02.");
+    r.fenceReply(3, prefix);
+    ok("GETKEY reply is quarantined and exactly one JOIN carries the key to the socket",
+        claimed && r.host.written.canFind("JOIN #locked private-canary")
+        && r.host.written.filter!(line => line.startsWith("JOIN ")).array.length == 1);
+    r.t.noteJoined("#another");
+    ok("an unrelated JOIN does not confirm assistance", r.last.requestId != join.requestId);
+    r.t.noteJoined("#locked");
+    ok("own JOIN confirms without returning the key", r.last.requestId == join.requestId
+        && r.last.status == ServiceStatus.confirmed && !r.last.toJson().toString().canFind("private-canary"));
+
+    auto repeated = r.request(ServiceAction.channelJoinWithKey, params);
+    repeated.expectedRevision = join.expectedRevision;
+    r.run(repeated);
+    r.verify("services.test", "services.test", "ChanServ");
+    ok("an already spent refusal cannot send another JOIN", r.last.requestId == repeated.requestId
+        && r.last.status == ServiceStatus.stale
+        && r.host.written.filter!(line => line.startsWith("JOIN ")).array.length == 1);
+
+    foreach (reply; ["", "Key for channel \x02#other\x02 is \x02other-key\x02."]) {
+        r = reviewKey();
+        join = startKey(r);
+        if (reply.length) r.feed(prefix ~ "NOTICE me :" ~ reply);
+        r.fenceReply(3, prefix);
+        ok(reply.length ? "a key for a different channel is never sent" : "an empty key frame never sends JOIN",
+            r.last.requestId == join.requestId && r.last.status == ServiceStatus.unconfirmed && !sentJoin(r));
+    }
+    foreach (interruption; ["join_superseded", "actor_changed", "epoch_changed"]) {
+        r = reviewKey();
+        join = startKey(r);
+        switch (interruption) {
+            case "join_superseded":
+                r.t.noteJoinAttempt("#LOCKED");
+                break;
+            case "actor_changed":
+                r.host.who = ServicesActor(ServicesActorState.none, "");
+                r.t.onOwnAccount(r.host.who);
+                break;
+            case "epoch_changed":
+                r.host.epoch = "33333333-3333-4333-8333-333333333333";
+                r.t.tick();
+                break;
+            default: assert(0);
+        }
+        r.feed(prefix ~ "NOTICE me :Key for channel \x02#locked\x02 is \x02private-canary\x02.");
+        r.fenceReply(3, prefix);
+        ok("join assist cannot send a key after " ~ interruption,
+            r.last.requestId == join.requestId && r.last.status != ServiceStatus.confirmed && !sentJoin(r));
+    }
+    r = reviewKey();
+    join = startKey(r);
+    r.feed(prefix ~ "NOTICE me :Key for channel \x02#locked\x02 is \x02private-canary\x02.");
+    r.fenceReply(3, prefix);
+    r.t.noteRefusedJoin("#locked", "475");
+    ok("a refused assisted JOIN rejects instead of issuing a new ticket",
+        r.last.requestId == join.requestId && r.last.status == ServiceStatus.rejected
+        && r.last.reasonCode == "join_refused");
+    auto review = r.request(ServiceAction.channelJoinAssist, params);
+    r.run(review);
+    r.verify("services.test", "services.test", "ChanServ");
+    ok("the assisted rejection itself offers no second attempt",
+        r.last.requestId == review.requestId && r.last.status == ServiceStatus.unavailable);
+}
+
+/// A small InspIRCd 4 with Anope's ChanServ: executes what the transport
+/// writes and answers in order. `before` may inject other people's events, or
+/// swallow a line by returning true.
+struct ModerationNet {
+    enum CS = ":ChanServ!services@services.test ";
+    enum BS = ":BotServ!services@services.test ";
+    enum VERSION = "Anope-2.1.29 (1935155) build #1, compiled Sun Jan  3 2027 09:02:03 UTC, flags G -- InspIRCd 4+ -- enc_bcrypt";
+    Rig r;
+    size_t read;
+    string[] bans; // "mask setBy setAt"
+    string[string] accounts, hosts;
+    string status = "founder";
+    string[] akicks;
+    bool delegate(string line) before;
+    bool stockKick;
+
+    static ModerationNet* make(bool managed = true, bool signedIn = true, string own = "@") {
+        auto n = new ModerationNet;
+        n.r = Rig.make(managed);
+        n.r.host.managed = managed;
+        if (!signedIn) n.r.host.who = ServicesActor(ServicesActorState.none, "");
+        n.r.host.caps["multi-prefix"] = "";
+        n.r.host.tokens = ["PREFIX": "(Yyqaohv)!*~&@%+", "EXTBAN": ",ACGNOQRSTUabcjmnorsuwz",
+            "ACCOUNTEXTBAN": "account,R", "CHANMODES": "IXbegw,k,FHJLfjl,ACDKMNOPQRSTcimnprstz", "MODES": "20"];
+        n.r.host.roster = ["me": own, "bob": "", "guest": ""];
+        n.accounts = ["me": signedIn ? "acct" : "", "bob": "Bobby", "guest": ""];
+        n.hosts = ["me": "me.host", "bob": "bob.host", "guest": "guest.host"];
+        return n;
+    }
+
+    void say(string line) { r.feed(line); }
+    string serviceListSetter = "services.test";
+
+    /// A MODE as everyone sees it: list and roster follow after the event.
+    void mode(string by, string change, string arg, string listedSetter = "") {
+        say(":" ~ by ~ " MODE #c " ~ change ~ " " ~ arg);
+        if (change == "+b") bans ~= arg ~ " " ~ (listedSetter.length ? listedSetter : by) ~ " 1700000500";
+        else if (change == "-b") bans = bans.filter!(b => !b.startsWith(arg ~ " ")).array;
+    }
+
+    ServicesResult run(ServiceAction action, string params, string revision = "") {
+        auto q = r.request(action, params, r.host.who.account);
+        q.expectedRevision = revision;
+        r.run(q);
+        while (read < r.host.written.length) {
+            auto line = r.host.written[read++];
+            if (before !is null && before(line)) continue;
+            answer(line);
+        }
+        return r.last.requestId == q.requestId ? r.last : ServicesResult.init;
+    }
+
+    size_t sent(string start) { return r.host.written.filter!(l => l.startsWith(start)).array.length; }
+    bool wrote(string line) { return r.host.written.canFind(line); }
+
+    void answer(string line) {
+        enum cs = "PRIVMSG ChanServ@services.test :", bs = "PRIVMSG BotServ@services.test :";
+        if (line.startsWith("PING ")) return say(":irc.test PONG irc.test :" ~ line[5 .. $]);
+        if (line.startsWith("WHOIS ")) {
+            const nick = line[6 .. $];
+            if (nick == "ChanServ" || nick == "BotServ") {
+                say(":irc.test 311 me " ~ nick ~ " services services.test * :Services");
+                say(":irc.test 312 me " ~ nick ~ " services.test :Anope");
+            } else if (auto host = nick in hosts) {
+                say(":irc.test 311 me " ~ nick ~ " ~u " ~ *host ~ " * :x");
+                if (accounts[nick].length) say(":irc.test 330 me " ~ nick ~ " " ~ accounts[nick] ~ " :is logged in as");
+            } else say(":irc.test 401 me " ~ nick ~ " :No such nick");
+            return say(":irc.test 318 me " ~ nick ~ " :End of /WHOIS list.");
+        }
+        if (line == "MODE #c b") {
+            foreach (b; bans) say(":irc.test 367 me #c " ~ b);
+            return say(":irc.test 368 me #c :End of channel ban list");
+        }
+        if (line.startsWith("MODE #c +b ") || line.startsWith("MODE #c -b "))
+            return mode("me!~u@me.host", line[8 .. 10], line[11 .. $]);
+        if (line.startsWith("MODE #c ")) return say(":me!~u@me.host " ~ line);
+        if (line.startsWith("KICK #c ")) {
+            say(":me!~u@me.host " ~ line);
+            return;
+        }
+        if (line.startsWith(bs)) {
+            const body_ = line[bs.length .. $];
+            if (body_ == "\x01VERSION\x01") return say(BS ~ "NOTICE me :\x01VERSION " ~ VERSION ~ "\x01");
+            if (body_.startsWith("\x01PING ")) return say(BS ~ "NOTICE me :" ~ body_);
+            return;
+        }
+        if (!line.startsWith(cs)) return;
+        const body_ = line[cs.length .. $];
+        void notice(string text) { say(CS ~ "NOTICE me :" ~ text); }
+        if (body_ == "\x01VERSION\x01") return notice("\x01VERSION " ~ VERSION ~ "\x01");
+        if (body_.startsWith("\x01PING ")) return notice(body_);
+        if (body_ == "HELP MODE") return notice("Syntax: MODE channel SET modes");
+        if (body_ == "HELP AKICK") return notice("Syntax: AKICK channel ADD {nick | mask} [reason]");
+        if (body_.startsWith("HELP ")) return notice("Syntax: " ~ body_[5 .. $] ~ " channel [+expiry] {nick | mask} [reason]");
+        if (body_ == "INFO #c") {
+            notice("Information about channel \x02#c\x02:");
+            return notice("Founder: somebody");
+        }
+        if (body_ == "STATUS #c") return notice(status == "founder" ? "\x02me\x02 is the founder of \x02#c\x02."
+            : "\x02me\x02 has no access on \x02#c\x02.");
+        if (body_ == "AKICK #c LIST") {
+            if (!akicks.length) return notice("#c autokick list is empty.");
+            notice("Autokick list for #c:");
+            notice("Number  Mask   Reason");
+            foreach (i, a; akicks) notice((i + 1).to!string ~ "       " ~ a ~ "  spam");
+            return notice("End of autokick list");
+        }
+        if (body_.startsWith("AKICK #c ADD ")) {
+            auto rest = body_[13 .. $];
+            const sp = rest.indexOf(' ');
+            akicks ~= sp < 0 ? rest : rest[0 .. sp];
+            return notice("\x02" ~ akicks[$ - 1] ~ "\x02 added to #c autokick list.");
+        }
+        foreach (start; ["BANMASK #c ", "MUTE #c "]) if (body_.startsWith(start)) {
+            const mask = (start[0] == 'M' ? "mute:" : "") ~ body_[start.length .. $];
+            notice("Kicked 0/1 users matching " ~ mask ~ " from #c.");
+            // Already set: the same words and no MODE.
+            foreach (b; bans) if (b.startsWith(mask ~ " ")) return;
+            return mode("ChanServ!services@services.test", "+b", mask, serviceListSetter);
+        }
+        if (body_.startsWith("MODE #c SET -b ")) return mode("ChanServ!services@services.test", "-b", body_[15 .. $]);
+    }
+}
+
+void moderationChecks() {
+    import ircfiber.irc.services_moderation : registerModerationOperations;
+    stderr.writeln("\n[services.moderation] exact bans, mutes, kicks and temporary status");
+    registerModerationOperations();
+    scope (exit) clearServicesOperations();
+    alias Review = ServiceAction.channelModerationReview;
+    alias Apply = ServiceAction.channelModerationApply;
+    alias List = ServiceAction.channelModerationList;
+    alias Remove = ServiceAction.channelModerationRemove;
+    enum CSM = "PRIVMSG ChanServ@services.test :";
+    enum BAN_BOB = `{"channel":"#c","operation":"ban","targetNick":"bob"}`;
+    enum BOB_DAY = `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account","durationSec":86400,"mask":"account:Bobby"}`;
+    string str(ServicesResult r, string key) {
+        return r.data.type == Json.Type.object && r.data[key].type == Json.Type.string ? r.data[key].get!string : "";
+    }
+
+    // ── managed: ChanServ, no kick, exact row ────────────────────────
+    {
+        auto n = ModerationNet.make();
+        auto v = n.run(Review, BAN_BOB);
+        ok("ban review names both exact list masks and offers Always only as a kicking one",
+            v.status == ServiceStatus.confirmed && str(v, "accountMask") == "account:Bobby"
+            && str(v, "hostMask") == "*!*@bob.host" && !v.data["canAlways"].get!bool && v.data["alwaysKicks"].get!bool
+            && v.capabilities["channelModerationApply"]["state"].get!string == "service_checked");
+        auto a = n.run(Apply, BOB_DAY, v.revision);
+        ok("a day ban returns the actual 367 row when InspIRCd lists the pinned service server",
+            a.status == ServiceStatus.confirmed && str(a, "kind") == "channelModerationEntry"
+            && str(a, "mask") == "account:Bobby" && str(a, "setBy") == "services.test"
+            && a.data["setAt"].get!long == 1_700_000_500 && n.wrote(CSM ~ "BANMASK #c account:Bobby"));
+        ok("no KICK, raw +b or stock BAN accompanies it", n.sent("KICK") == 0 && n.sent("MODE #c +b") == 0
+            && n.sent(CSM ~ "BAN ") == 0);
+        auto again = n.run(Apply, BOB_DAY, v.revision);
+        ok("the review is spent once the row exists", again.status == ServiceStatus.stale
+            && n.sent(CSM ~ "BANMASK") == 1);
+    }
+    {
+        auto n = ModerationNet.make();
+        n.r.host.tokens["NETWORK"] = "unrelated-list-setter";
+        n.serviceListSetter = "other.test";
+        auto v = n.run(Review, BAN_BOB);
+        auto a = n.run(Apply, BOB_DAY, v.revision);
+        ok("a different server in 367 cannot claim the verified service's MODE",
+            a.status == ServiceStatus.unconfirmed && a.reasonCode == "readback_mismatch"
+            && n.sent(CSM ~ "BANMASK") == 1 && n.sent("MODE #c +b") == 0);
+    }
+    {
+        auto n = ModerationNet.make();
+        auto v = n.run(Review, `{"channel":"#c","operation":"mute","targetNick":"guest"}`);
+        ok("a signed-out target has no account mask and is not given one",
+            str(v, "accountMask") == "" && str(v, "hostMask") == "mute:*!*@guest.host");
+        auto refused = n.run(Apply, `{"channel":"#c","operation":"mute","targetNick":"guest","subject":"account","durationSec":3600}`, v.revision);
+        ok("choosing Account for them sends nothing", refused.status == ServiceStatus.rejected
+            && refused.reasonCode == "subject_unavailable" && n.sent(CSM ~ "MUTE") == 0);
+        auto a = n.run(Apply, `{"channel":"#c","operation":"mute","targetNick":"guest","subject":"host","durationSec":3600,"mask":"mute:*!*@guest.host"}`, v.revision);
+        ok("MUTE gets the inner mask once and proves the outer extban",
+            a.status == ServiceStatus.confirmed && str(a, "mask") == "mute:*!*@guest.host"
+            && n.wrote(CSM ~ "MUTE #c *!*@guest.host") && n.sent("KICK") == 0);
+    }
+    {
+        auto n = ModerationNet.make();
+        n.bans = ["R:bobby op!o@h 1600000000"];
+        auto v = n.run(Review, BAN_BOB);
+        auto a = n.run(Apply, BOB_DAY, v.revision);
+        ok("another spelling of the same account ban is already set, never adopted",
+            v.data["entries"].length == 1 && a.status == ServiceStatus.rejected && a.reasonCode == "already_set"
+            && n.sent(CSM ~ "BANMASK") == 0);
+    }
+    foreach (missing; ["no access", "no command", "no account", "no trust"]) foreach (operation; ["ban", "mute"]) {
+        auto n = ModerationNet.make(true, missing != "no account");
+        const about = `{"channel":"#c","operation":"` ~ operation ~ `","targetNick":"bob"`;
+        if (missing == "no access") n.status = "none";
+        if (missing == "no trust") n.r.host.cfg = ServicesConfig.init;
+        n.before = (string l) {
+            if (missing != "no command" || (l != CSM ~ "HELP BANMASK" && l != CSM ~ "HELP MUTE")) return false;
+            n.say(ModerationNet.CS ~ "NOTICE me :No help available for \x02" ~ l[CSM.length + 5 .. $] ~ "\x02.");
+            return true;
+        };
+        auto v = n.run(Review, about ~ "}");
+        auto a = n.run(Apply, about ~ `,"subject":"host","durationSec":86400}`, v.revision);
+        ok("our network never falls back to a raw " ~ operation ~ " with " ~ missing,
+            v.status == ServiceStatus.confirmed
+            && v.capabilities["channelModerationApply"]["state"].get!string == "denied"
+            && a.status == ServiceStatus.rejected && a.reasonCode.length
+            && a.reasonCode != "channel_operator_required" && n.sent("MODE #c +b") == 0
+            && n.sent(CSM ~ "BANMASK") == 0 && n.sent(CSM ~ "MUTE") == 0);
+    }
+    {
+        auto n = ModerationNet.make(true, false);
+        auto v = n.run(Review, `{"channel":"#c","operation":"ban","mask":"*!*@bad.host"}`);
+        auto a = n.run(Apply, `{"channel":"#c","operation":"ban","subject":"mask","mask":"*!*@bad.host","durationSec":60}`, v.revision);
+        ok("an explicit mask on our network still uses the operator's live status",
+            a.status == ServiceStatus.confirmed && n.wrote("MODE #c +b *!*@bad.host") && n.sent("PRIVMSG") == 0);
+    }
+    {
+        auto n = ModerationNet.make();
+        n.r.host.tokens["NETWORK"] = "refusal";
+        auto v = n.run(Review, BAN_BOB);
+        n.before = (string l) {
+            if (!l.startsWith(CSM ~ "BANMASK")) return false;
+            n.say(ModerationNet.CS ~ "NOTICE me :Access denied.");
+            return true;
+        };
+        auto a = n.run(Apply, BOB_DAY, v.revision);
+        ok("a ChanServ refusal is rejected without another route", a.status == ServiceStatus.rejected
+            && a.reasonCode == "access_denied" && n.sent("MODE #c +b") == 0);
+    }
+    foreach (event; [":mallory!m@h MODE #c +b account:Bobby", ":ChanServ!services@services.test MODE #c +b account:Other",
+            ":ChanServ!fake@services.test MODE #c +b account:Bobby", ""]) {
+        auto n = ModerationNet.make();
+        n.r.host.tokens["NETWORK"] = "net" ~ event;
+        auto v = n.run(Review, BAN_BOB);
+        n.before = (string l) {
+            if (!l.startsWith(CSM ~ "BANMASK")) return false;
+            n.say(ModerationNet.CS ~ "NOTICE me :Kicked 0/1 users matching account:Bobby from #c.");
+            if (event.length) n.say(event);
+            return true;
+        };
+        auto a = n.run(Apply, BOB_DAY, v.revision);
+        n.r.host.now += SERVICES_ORDINARY_DEADLINE_MS;
+        n.r.t.tick();
+        ok("ack with " ~ (event.length ? "the wrong MODE" : "no MODE") ~ " is unconfirmed: " ~ event,
+            n.r.last.status == ServiceStatus.unconfirmed && n.sent(CSM ~ "BANMASK") == 1 && n.sent("MODE #c +b") == 0);
+    }
+    {
+        // Two operators on this engine: only one MODE will follow.
+        auto first = ModerationNet.make(), second = ModerationNet.make();
+        foreach (n; [first, second]) n.r.host.tokens["NETWORK"] = "shared";
+        auto v1 = first.run(Review, BAN_BOB), v2 = second.run(Review, BAN_BOB);
+        first.before = (string l) => l.startsWith(CSM ~ "BANMASK");
+        first.run(Apply, BOB_DAY, v1.revision);
+        auto a = second.run(Apply, BOB_DAY, v2.revision);
+        ok("a second actor cannot claim the ban in flight", a.reasonCode == "moderation_busy"
+            && second.sent(CSM ~ "BANMASK") == 0);
+    }
+
+    // ── identity changes between review and dispatch ─────────────────
+    foreach (change; ["quit", "nick reused", "logged out", "left"]) {
+        auto n = ModerationNet.make();
+        n.r.host.tokens["NETWORK"] = "id" ~ change;
+        auto v = n.run(Review, BAN_BOB);
+        final switch (change) {
+            case "quit": n.hosts.remove("bob"); n.r.host.roster.remove("bob"); break;
+            case "nick reused": n.accounts["bob"] = "Eve"; n.hosts["bob"] = "eve.host"; break;
+            case "logged out": n.accounts["bob"] = ""; break;
+            case "left": n.r.host.roster.remove("bob"); break;
+        }
+        auto a = n.run(Apply, `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"host","durationSec":86400}`, v.revision);
+        ok("a target who " ~ change ~ " stales the review", a.status == ServiceStatus.stale
+            && n.sent(CSM ~ "BANMASK") == 0 && n.sent("MODE #c +b") == 0);
+    }
+    {
+        auto n = ModerationNet.make(false, false);
+        auto v = n.run(Review, `{"channel":"#c","operation":"kick","targetNick":"bob"}`);
+        // The line waits for its fence while bob renames.
+        n.before = (string l) {
+            if (l.startsWith("PING ") && n.r.host.written.length > 3 && !n.sent("KICK")) {
+                n.before = null;
+                n.say(":bob!~u@bob.host NICK :bob2");
+            }
+            return false;
+        };
+        n.read = n.r.host.written.length;
+        auto a = n.run(Apply, `{"channel":"#c","operation":"kick","targetNick":"bob"}`, v.revision);
+        ok("a rename right before the write stops the kick", a.status == ServiceStatus.stale && n.sent("KICK") == 0);
+    }
+
+    // ── live authority, no services ──────────────────────────────────
+    {
+        auto n = ModerationNet.make(false, false);
+        auto v = n.run(Review, `{"channel":"#c","operation":"kick","targetNick":"bob"}`);
+        auto a = n.run(Apply, `{"channel":"#c","operation":"kick","targetNick":"bob","reason":"enough now"}`, v.revision);
+        ok("a signed-out operator kicks without ChanServ", v.capabilities["channelModerationApply"]["state"].get!string == "allowed"
+            && a.status == ServiceStatus.confirmed && n.wrote("KICK #c bob :enough now") && n.sent("PRIVMSG") == 0);
+        n.before = (string l) {
+            if (!l.startsWith("KICK ")) return false;
+            n.say(":other!o@h KICK #c bob :mine");
+            n.say(":irc.test 441 me bob #c :They are not on that channel");
+            return true;
+        };
+        a = n.run(Apply, `{"channel":"#c","operation":"kick","targetNick":"bob"}`, v.revision);
+        ok("someone else's kick is not ours", a.status == ServiceStatus.rejected && a.reasonCode == "target_not_in_channel");
+        n.before = (string l) => l.startsWith("KICK ");
+        a = n.run(Apply, `{"channel":"#c","operation":"kick","targetNick":"bob"}`, v.revision);
+        ok("a kick the server never answers is unconfirmed after its fence", a.status == ServiceStatus.unconfirmed
+            && a.reasonCode == "effect_not_observed");
+        n.before = (string l) {
+            if (!l.startsWith("KICK ")) return false;
+            n.r.t.onDisconnect();
+            return true;
+        };
+        a = n.run(Apply, `{"channel":"#c","operation":"kick","targetNick":"bob"}`, v.revision);
+        ok("a disconnect after the write is unconfirmed, never stale", a.status == ServiceStatus.unconfirmed);
+    }
+    {
+        auto n = ModerationNet.make(false, false, "");
+        auto v = n.run(Review, `{"channel":"#c","operation":"kick","targetNick":"bob"}`);
+        auto a = n.run(Apply, `{"channel":"#c","operation":"kick","targetNick":"bob"}`, v.revision);
+        ok("no channel status, no kick", a.status == ServiceStatus.rejected && a.reasonCode == "channel_operator_required"
+            && n.sent("KICK") == 0);
+    }
+    {
+        auto n = ModerationNet.make(false, false);
+        auto v = n.run(Review, BAN_BOB);
+        ok("an unproven account spelling is withheld, the host mask is not", str(v, "accountMask") == ""
+            && str(v, "hostMask") == "*!*@bob.host");
+        n.bans = ["R:eve op!o@h 1600000000"];
+        v = n.run(Review, BAN_BOB);
+        ok("a listed spelling proves the server keeps it", str(v, "accountMask") == "R:Bobby");
+        auto a = n.run(Apply, `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account","durationSec":60}`, v.revision);
+        ok("a live ban is proven by our own MODE and row", a.status == ServiceStatus.confirmed
+            && str(a, "setBy") == "me!~u@me.host" && n.wrote("MODE #c +b R:Bobby") && n.sent("KICK") == 0);
+        v = n.run(Review, `{"channel":"#c","operation":"ban","mask":"*!*@bad.host"}`);
+        n.before = (string l) {
+            if (!l.startsWith("MODE #c +b")) return false;
+            n.mode("me!~u@me.host", "+b", "*!*@bad.host.rewritten");
+            return true;
+        };
+        a = n.run(Apply, `{"channel":"#c","operation":"ban","subject":"mask","mask":"*!*@bad.host","durationSec":60}`, v.revision);
+        ok("a mask the server rewrote is not this request's proof", a.status == ServiceStatus.unconfirmed);
+    }
+
+    // ── temporary status ─────────────────────────────────────────────
+    {
+        auto n = ModerationNet.make(false, false);
+        n.r.host.roster["bob"] = "~@+";
+        n.r.host.roster["me"] = "~@";
+        auto v = n.run(Review, `{"channel":"#c","operation":"rank","targetNick":"bob"}`);
+        auto a = n.run(Apply, `{"channel":"#c","operation":"rank","targetNick":"bob","rank":"v"}`, v.revision);
+        ok("choosing Voice removes op and keeps voice and founder", str(v, "currentModes") == "qov"
+            && str(v, "supportedModes") == "ohv" && a.status == ServiceStatus.confirmed
+            && n.wrote("MODE #c -o bob") && str(a, "currentModes").canFind('q') && !str(a, "currentModes").canFind('o'));
+        n.before = (string l) {
+            if (!l.startsWith("MODE #c -")) return false;
+            n.say(":me!~u@me.host MODE #c -o bob");
+            return true;
+        };
+        a = n.run(Apply, `{"channel":"#c","operation":"rank","targetNick":"bob","rank":"none"}`, v.revision);
+        ok("a half-applied change is unconfirmed", n.wrote("MODE #c -ov bob bob")
+            && a.status == ServiceStatus.unconfirmed && a.reasonCode == "partial_effect");
+        n.r.host.roster["me"] = "%";
+        n.r.host.roster["bob"] = "";
+        v = n.run(Review, `{"channel":"#c","operation":"rank","targetNick":"bob"}`);
+        ok("a half-op may only voice", str(v, "supportedModes") == "v");
+    }
+
+    // ── list and exact removal ───────────────────────────────────────
+    enum REMOVE = `{"channel":"#c","mask":"*!*@bob.host","setBy":"op!o@h","setAt":1600000000}`;
+    enum FILTER = `{"channel":"#c","mask":"*!*@bob.host"}`;
+    {
+        auto n = ModerationNet.make();
+        n.bans = ["*!*@bob.host op!o@h 1600000000", "x!*@bob.host op!o@h 1600000001"];
+        auto v = n.run(List, FILTER);
+        auto a = n.run(Remove, REMOVE, v.revision);
+        ok("a listed entry is removed exactly", v.data["entries"].length == 1 && a.status == ServiceStatus.confirmed
+            && n.wrote("MODE #c -b *!*@bob.host") && n.bans.length == 1 && n.sent(CSM ~ "UNBAN") == 0);
+        a = n.run(Remove, REMOVE, v.revision);
+        ok("removing it again says the entry is absent", a.status == ServiceStatus.stale && a.reasonCode == "entry_absent"
+            && n.sent("MODE #c -b") == 1);
+        n.bans = ["*!*@bob.host other!o@h 1600009999"];
+        a = n.run(Remove, REMOVE, v.revision);
+        ok("a replacement with the same mask is protected", a.status == ServiceStatus.stale
+            && a.reasonCode == "entry_changed" && n.sent("MODE #c -b") == 1);
+        n.bans = ["*!*@bob.host op!o@h 1600000000"];
+        a = n.run(Remove, REMOVE, "not-a-review");
+        ok("removal needs a fresh list revision", a.reasonCode == "revision_changed" && n.sent("MODE #c -b") == 1);
+        v = n.run(List, FILTER);
+        n.before = (string l) {
+            if (!l.startsWith("MODE #c -b")) return false;
+            n.mode("other!o@h", "-b", "*!*@bob.host");
+            n.mode("other!o@h", "+b", "*!*@bob.host");
+            n.mode("me!~u@me.host", "-b", "*!*@bob.host");
+            return true;
+        };
+        a = n.run(Remove, REMOVE, v.revision);
+        ok("a replacement racing the removal is unconfirmed", a.status == ServiceStatus.unconfirmed
+            && a.reasonCode == "entry_replaced");
+    }
+    {
+        auto n = ModerationNet.make(true, true, "");
+        n.bans = ["*!*@bob.host op!o@h 1600000000", "x!*@bob.host op!o@h 1600000001"];
+        auto v = n.run(List, FILTER);
+        auto a = n.run(Remove, REMOVE, v.revision);
+        ok("ChanServ's pattern removal is refused when it would reach another ban",
+            a.status == ServiceStatus.rejected && a.reasonCode == "removal_not_exact" && n.sent("PRIVMSG") == 0);
+        n.bans = n.bans[0 .. 1];
+        v = n.run(List, FILTER);
+        a = n.run(Remove, REMOVE, v.revision);
+        ok("without live status one exact entry is removed through ChanServ", a.status == ServiceStatus.confirmed
+            && n.wrote(CSM ~ "MODE #c SET -b *!*@bob.host") && !n.bans.length);
+    }
+    {
+        auto n = ModerationNet.make();
+        n.before = (string l) {
+            if (l != "MODE #c b") return false;
+            n.say(":irc.test 482 me #c :You're not a channel operator");
+            return true;
+        };
+        ok("an unreadable list is never an empty one", n.run(List, `{"channel":"#c"}`).status == ServiceStatus.unavailable);
+        n.before = (string l) {
+            if (l != "MODE #c b") return false;
+            n.say(":irc.test 367 me #c *!*@x");
+            n.say(":irc.test 368 me #c :End");
+            return true;
+        };
+        ok("a row without setter and time is not listable", n.run(List, `{"channel":"#c"}`).status == ServiceStatus.unavailable);
+    }
+
+    // ── Always ───────────────────────────────────────────────────────
+    {
+        auto n = ModerationNet.make();
+        auto v = n.run(Review, BAN_BOB);
+        auto a = n.run(Apply, `{"channel":"#c","operation":"ban","targetNick":"bob","subject":"account","durationSec":0,"reason":"spam","kick":true}`, v.revision);
+        ok("Always is one proven AKICK by account", a.status == ServiceStatus.confirmed && str(a, "mask") == "Bobby"
+            && str(a, "kind") == "channelModerationAlways" && n.wrote(CSM ~ "AKICK #c ADD Bobby spam")
+            && n.sent("MODE #c +b") == 0 && n.sent(CSM ~ "BANMASK") == 0 && n.sent("KICK") == 0);
+    }
+}
+
 int main() {
     recoveryTransitionChecks();
     nativeChecks();
     transportChecks();
     mutationPreflightChecks();
+    joinAssistChecks();
+    moderationChecks();
     frameBoundsChecks();
     nativeIdentityChecks();
     accountHubChecks();

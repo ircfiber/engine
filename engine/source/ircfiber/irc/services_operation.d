@@ -139,6 +139,23 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         case ServiceAction.channelModeLockChange: return [syntax("MODE", "channel LOCK {ADD|DEL|SET|LIST} [what]")];
         case ServiceAction.channelAkickAdd: return [syntax("AKICK", "channel ADD {nick | mask} [reason]")];
         case ServiceAction.channelAkickRemove: return [syntax("AKICK", "channel DEL {nick | mask | entry-num | list}")];
+        case ServiceAction.channelOptionSet: {
+            const option = servicesChannelOptionName(provider);
+            if (!option.length) return null;
+            return [syntax("SET " ~ option, option == "SIGNKICK" ? "channel {ON | LEVEL | OFF}" : "channel {ON | OFF}")];
+        }
+        case ServiceAction.channelEntryMessageList: return [syntax("ENTRYMSG", "channel LIST")];
+        case ServiceAction.channelEntryMessageAdd: return [syntax("ENTRYMSG", "channel ADD message")];
+        case ServiceAction.channelEntryMessageRemove: return [syntax("ENTRYMSG", "channel DEL num")];
+        case ServiceAction.channelSync: return [syntax("SYNC", "channel")];
+        case ServiceAction.channelClonePreview: case ServiceAction.channelClone:
+            return [syntax("CLONE", "channel target [what]")];
+        case ServiceAction.channelUp: return [syntax("UP", "[channel [nick]]")];
+        case ServiceAction.channelDown: return [syntax("DOWN", "[channel [nick]]")];
+        case ServiceAction.channelSeen: return [syntax("SEEN", "nick", ServiceSyntaxKind.literal)];
+        case ServiceAction.channelInvite: return [syntax("INVITE", "channel [nick]")];
+        case ServiceAction.channelUnbanSelf: return [syntax("UNBAN", "channel [nick]")];
+        case ServiceAction.channelJoinWithKey: return [syntax("GETKEY", "channel")];
         case ServiceAction.botList: return servicesReadSyntax(ServiceReadSyntax.botList, v21);
         case ServiceAction.botInfo: return servicesReadSyntax(ServiceReadSyntax.botInfo, v21);
         case ServiceAction.botAssign: return [syntax("ASSIGN", "channel nick")];
@@ -151,6 +168,8 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         case ServiceAction.botRemove: return v21 ? [syntax("DELBOT", "channel nick", ServiceSyntaxKind.literal)] : null;
         case ServiceAction.botGreet: return [syntax("SET GREET", "channel {ON|OFF}")];
         case ServiceAction.botFantasy: return [syntax("SET FANTASY", "channel {ON|OFF}")];
+        case ServiceAction.botSay: return [syntax("SAY", "channel text")];
+        case ServiceAction.botAct: return [syntax("ACT", "channel text")];
         // Our own Anope 2.1 module: upstream's catalogs have none of these forms.
         case ServiceAction.relayStatus: return relaySyntax(v21, "STATUS");
         case ServiceAction.relayPair: return relaySyntax(v21, "PAIR [IN | BOTH]");
@@ -171,6 +190,8 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         case ServiceAction.memoList: return servicesReadSyntax(ServiceReadSyntax.memoList, v21);
         case ServiceAction.memoRead: return [syntax("READ", "[channel] {num | list | LAST | NEW | ALL}")];
         case ServiceAction.memoSend: return [syntax("SEND", "{nick | channel} memo-text")];
+        case ServiceAction.memoCheck: return [syntax("CHECK", "nick", ServiceSyntaxKind.literal)];
+        case ServiceAction.memoCancel: return [syntax("CANCEL", "{nick | channel}")];
         case ServiceAction.memoDelete: return [syntax("DEL", "[channel] {num | list | LAST | ALL}")];
         case ServiceAction.memoIgnoreList: return [syntax("IGNORE", "[channel] LIST")];
         case ServiceAction.memoIgnoreAdd: return [syntax("IGNORE", "[channel] ADD entry")];
@@ -192,8 +213,27 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         // not have an additional command HELP gate.
         case ServiceAction.discover:
         case ServiceAction.channelInfo:
+        case ServiceAction.channelOptionList:
+        case ServiceAction.channelJoinAssist:
+        case ServiceAction.channelModerationReview:
+        case ServiceAction.channelModerationApply:
+        case ServiceAction.channelModerationList:
+        case ServiceAction.channelModerationRemove:
         case ServiceAction.channelAkickList:
         case ServiceAction.hostInfo: return null;
+    }
+}
+
+/// The closed Anope SET suffix for a validated wire option.
+string servicesChannelOptionName(string option) @safe pure nothrow @nogc {
+    switch (option) {
+        case "restricted": return "RESTRICTED";
+        case "secureOps": return "SECUREOPS";
+        case "peace": return "PEACE";
+        case "persist": return "PERSIST";
+        case "privateChannel": return "PRIVATE";
+        case "signKick": return "SIGNKICK";
+        default: return "";
     }
 }
 

@@ -27,6 +27,9 @@
  *    carries the text.
  *  - Channel memos are `LIST|READ|DEL <channel> …` (optional `channel`
  *    param); every reply is verified to name that channel.
+ *  - MemoServ CHECK/CANCEL address a proven registered account, never a
+ *    bare nick. CANCEL removes the newest UNREAD memo while CHECK reports
+ *    the newest memo, so only a freshly checked unread one is cancelable.
  *
  * Generic `details` omit own/private INFO, memo bodies and lists, generated
  * confirmation codes, decrypted password echoes and vhost DNS tokens.
@@ -83,6 +86,8 @@ void registerIdentityServicesOperations() {
     reg(ServiceAction.memoRead, &runMemoRead);
     reg(ServiceAction.memoSend, &runMemoSend);
     reg(ServiceAction.memoDelete, &runMemoDelete);
+    reg(ServiceAction.memoCheck, &runMemoCheck);
+    reg(ServiceAction.memoCancel, &runMemoCancel);
     reg(ServiceAction.memoIgnoreList, &runMemoIgnoreList);
     reg(ServiceAction.memoIgnoreAdd, &runMemoIgnoreAdd);
     reg(ServiceAction.memoIgnoreRemove, &runMemoIgnoreRemove);
@@ -156,6 +161,13 @@ private enum M_INFO_ONLINE = "%s is currently online.";
 private enum M_INFO_ACCOUNT_ID = "%s (ID: %zu)";
 private enum K_ACCOUNT = "Account";
 private enum K_VHOST = "VHost";
+private enum K_ACCOUNT_REGISTERED = "Account registered";
+private enum K_LAST_SEEN = "Last seen";
+/// INFO rows about somebody else that never leave the engine: where they
+/// connect from, what they wrote when leaving, and their email. The two dates
+/// go out as checked fields instead of native text.
+private static immutable string[] INFO_WITHHELD = ["Online from", "Last seen address", "Last seen mask",
+    "Last quit message", "Email address", "VHost", K_ACCOUNT_REGISTERED, K_LAST_SEEN];
 private static immutable string[] INFO_KEYS_21 = ["Account", "Account registered", "Nick registered",
     "Online from", "Last seen", "Last seen mask", "Last quit message", "Email address", "VHost", "Expires",
     "Options", "Greet", "Suspended", "Suspended by", "Suspend reason", "Suspended on", "Suspension expires",
@@ -252,6 +264,12 @@ private enum M_MEMO_X_NONE = "%s has no memos.";
 private enum M_MEMO_DELETED_ALL_CHAN = "All memos for channel %s have been deleted.";
 private enum M_MEMO_READ_HINT_CHAN_21 = "To delete, type: \x02%s %s %d\x02";
 private enum M_MEMO_READ_HINT_CHAN_20 = "To delete, type: \x02%s%s %s %s %d\x02";
+// ms_check.cpp, ms_cancel.cpp (same texts and semantics in both releases).
+private enum M_MEMO_CHECK_UNREAD = "The last memo you sent to %s (sent on %s) has not yet been read.";
+private enum M_MEMO_CHECK_READ = "The last memo you sent to %s (sent on %s) has been read.";
+private enum M_MEMO_CHECK_NONE = "Nick %s doesn't have a memo from you.";
+private enum M_MEMO_CANCELLED = "Last memo to \x02%s\x02 has been cancelled.";
+private enum M_MEMO_NOT_CANCELABLE = "No memo was cancelable.";
 // Identical to services_channel.d's template of the same name.
 private enum M_CHAN_NOT_REGISTERED = "Channel \x02%s\x02 isn't registered.";
 /// Unsolicited MemoServ arrival notices (no `+reply`), both releases.
@@ -382,6 +400,15 @@ private static immutable string[3][] MEMO_REFUSALS = [
     [M_CHAN_NOT_REGISTERED, "r", "channel_not_registered"],
     [M_MEMO_X_NONE, "r", "memo_not_found"],
     ["Sorry, memo sending is temporarily disabled.", "u", "temporarily_unavailable"],
+];
+
+private static immutable string[3][] MEMO_CHECK_REFUSALS = [
+    [M_NOT_REGISTERED, "r", "recipient_not_registered"],
+];
+
+private static immutable string[3][] MEMO_CANCEL_REFUSALS = [
+    [M_MEMO_NOT_CANCELABLE, "r", "memo_not_cancelable"],
+    [M_NOT_REGISTERED, "r", "recipient_not_registered"],
 ];
 
 private static immutable string[3][] MEMO_LIST_REFUSALS = [
@@ -807,6 +834,12 @@ struct NickInfo {
     string account;
     bool unconfirmed;
     bool online;
+    /// When the account (not the nick) was registered: an absolute time in the
+    /// reader's own services language and time zone; "" if not stated.
+    string accountRegistered;
+    /// When services last saw `nick` itself, in the same form. People using
+    /// another nick of the account are not seen under this one.
+    string lastSeen;
     string operType;
     string[2][] fields;
     bool vhostFound;
@@ -890,19 +923,34 @@ NickInfo parseNickInfo(AnopeGrammar g, const ref ServiceFrame f) {
             r.vhostFound = true;
             r.vhost = value;
         } else if (key == "Online from") r.online = true;
+        else if (g.v21 && (key == K_ACCOUNT_REGISTERED || key == K_LAST_SEEN)) {
+            // 2.0 has one "Registered" row, which dates the nick.
+            const time = absoluteServiceTime(value);
+            if (absoluteTimeShape(time)) (key == K_LAST_SEEN ? r.lastSeen : r.accountRegistered) = time;
+        }
         r.addField(key, value);
     }
+    if (r.online) r.lastSeen = ""; // INFO gives one or the other
     return r;
 }
 
-private Json nickInfoJson(const ref NickInfo i) {
+/// The INFO dates may be shown for `requested`: INFO described exactly that
+/// nick and, when a live nick led here, the account that nick is logged in to.
+bool accountDatesBound(const ref NickInfo info, string requested, bool targeted, NickEq same) {
+    return info.registered && info.account.length && same(info.nick, requested)
+        && (!targeted || same(info.account, requested));
+}
+
+private Json nickInfoJson(const ref NickInfo i, bool withhold = false) {
     auto j = Json(["kind": Json("account"), "nick": Json(i.nick), "registered": Json(i.registered)]);
     if (i.account.length) j["account"] = Json(i.account);
     if (i.registered) j["confirmed"] = Json(!i.unconfirmed);
     if (i.service) j["service"] = Json(true);
     if (i.online) j["online"] = Json(true);
     Json[] fields;
-    foreach (ref fv; i.fields) fields ~= Json(["name": Json(fv[0]), "value": Json(fv[1])]);
+    foreach (ref fv; i.fields)
+        if (!withhold || !INFO_WITHHELD.canFind(fv[0]))
+            fields ~= Json(["name": Json(fv[0]), "value": Json(fv[1])]);
     j["fields"] = Json(fields);
     return j;
 }
@@ -978,7 +1026,7 @@ private void runAccountInfo(ServicesTransaction txn, AnopeGrammar g) {
             // the parsed account, not the requested name.
             const ownView = privateInfoView(actor, info, account, &txn.sameNick);
             string[] details = null;
-            auto data = nickInfoJson(info);
+            auto data = nickInfoJson(info, !ownView && !ownNickUnidentified);
             if (targetNick.length) {
                 // Evidence: this nick was logged into `account` at request time.
                 data["targetNick"] = Json(targetNick);
@@ -988,6 +1036,10 @@ private void runAccountInfo(ServicesTransaction txn, AnopeGrammar g) {
                 // The WHOIS account must be the account INFO describes.
                 txn.complete(ServiceStatus.unconfirmed, "account_mismatch", data, "", Json.undefined, details);
                 return;
+            }
+            if (accountDatesBound(info, account, targetNick.length > 0, &txn.sameNick)) {
+                if (info.accountRegistered.length) data["accountRegistered"] = Json(info.accountRegistered);
+                if (info.lastSeen.length) data["lastSeen"] = Json(info.lastSeen);
             }
             if (ownView) {
                 data["ownAccount"] = Json(true);
@@ -2529,6 +2581,279 @@ private void runMemoDelete(ServicesTransaction txn, AnopeGrammar g) {
             });
         });
     });
+}
+
+// ── MemoServ CHECK / CANCEL ────────────────────────────────────────────────
+
+/// The actor's newest memo to one account, as CHECK reported it.
+struct MemoCheckState {
+    bool ok;
+    /// The reply described another recipient.
+    bool otherRecipient;
+    /// The recipient holds a memo from the actor.
+    bool found;
+    bool unread;
+    /// Absolute time only; "" when none was found.
+    string sentAt;
+}
+
+/// Words `strftime` prints for the shipped Anope languages (glibc `%a`/`%b`
+/// without their final dot, and the `%A` of the 2.0 German format).
+private static immutable string[] TIME_MONTHS = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    "Mär", "Mai", "Okt", "Dez",
+    "Ιαν", "Φεβ", "Μαρ", "Μάρ", "Απρ", "Μαΐ", "Μάι", "Ιουν", "Ιούν", "Ιουλ", "Ιούλ", "Αυγ", "Αύγ", "Σεπ", "Οκτ",
+    "Νοε", "Νοέ", "Δεκ",
+    "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+    "janv", "févr", "mars", "avril", "mai", "juin", "juil", "août", "sept", "déc",
+    "gen", "apr", "mag", "giu", "lug", "set", "ott",
+    "jan", "mrt", "mei", "aug", "okt", "dec",
+    "sty", "lut", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru",
+    "fev", "out", "dez", "ian", "iun", "iul",
+    "Oca", "Şub", "Nis", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
+];
+private static immutable string[] TIME_WEEKDAYS = [
+    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+    "So", "Mo", "Di", "Mi", "Do", "Fr", "Sa",
+    "Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag",
+    "Κυρ", "Δευ", "Τρι", "Τετ", "Πεμ", "Παρ", "Σαβ",
+    "dom", "lun", "mar", "mié", "jue", "vie", "sáb",
+    "dim", "mer", "jeu", "ven", "sam", "gio", "sab",
+    "zo", "ma", "di", "wo", "do", "vr", "za",
+    "nie", "pon", "wto", "śro", "czw", "pią", "sob",
+    "seg", "ter", "qua", "qui", "sex",
+    "Du", "Lu", "Ma", "Jo", "Vi", "Sb",
+    "Paz", "Pzt", "Sal", "Çrş", "Prş", "Cum", "Cts",
+];
+/// Every lettered `%Z` in the tz database; the other zones print an offset.
+private static immutable string[] TIME_ZONES = [
+    "ACDT", "ACST", "ADT", "AEDT", "AEST", "AKDT", "AKST", "AST", "AWST", "BST", "CAT", "CDT", "CEST", "CET",
+    "CST", "ChST", "EAT", "EDT", "EEST", "EET", "EST", "GMT", "HDT", "HKT", "HST", "IDT", "IST", "JST", "KST",
+    "MDT", "MSK", "MST", "NDT", "NST", "NZDT", "NZST", "PDT", "PKT", "PST", "SAST", "SST", "UTC", "WAT", "WEST",
+    "WET", "WIB", "WIT", "WITA",
+];
+
+/// `t` is `minDigits`..`maxDigits` digits with a value in lo..hi.
+private bool timeNumber(string t, size_t minDigits, size_t maxDigits, uint lo, uint hi) {
+    if (t.length < minDigits || t.length > maxDigits) return false;
+    uint v;
+    foreach (char ch; t) {
+        if (!isDigit(ch)) return false;
+        v = v * 10 + (ch - '0');
+    }
+    return v >= lo && v <= hi;
+}
+
+/// A whole absolute date and time with seconds, and nothing else: every word
+/// must be a known date part. The text reaches the browser and decides
+/// whether a memo may be cancelled, so an unlisted format fails closed.
+bool absoluteTimeShape(string text) {
+    if (!text.length || text.length > 96) return false;
+    size_t times, dates, days, years, halves, zones;
+    size_t months, weekdays, either; // "mar" is both March and Tuesday
+    foreach (word; text.split(' ')) {
+        string t = word;
+        if (!t.length) continue; // `%e` pads the day
+        if (t[$ - 1] == ',') t = t[0 .. $ - 1];
+        if (t.length && t[$ - 1] == '.') t = t[0 .. $ - 1];
+        if (t.length == 8 && t[2] == ':' && t[5] == ':') {
+            if (!timeNumber(t[0 .. 2], 2, 2, 0, 23) || !timeNumber(t[3 .. 5], 2, 2, 0, 59)
+                    || !timeNumber(t[6 .. 8], 2, 2, 0, 60)) return false;
+            ++times;
+        } else if (t.length == 10 && t[2] == '.' && t[5] == '.') {
+            if (!timeNumber(t[0 .. 2], 2, 2, 1, 31) || !timeNumber(t[3 .. 5], 2, 2, 1, 12)
+                    || !timeNumber(t[6 .. 10], 4, 4, 1970, 9999)) return false;
+            ++dates;
+        } else if (timeNumber(t, 1, 2, 1, 31)) ++days;
+        else if (timeNumber(t, 4, 4, 1970, 9999)) ++years;
+        else if (t == "AM" || t == "PM") ++halves;
+        else if (TIME_ZONES.canFind(t) || ((t.length == 3 || t.length == 5) && (t[0] == '+' || t[0] == '-')
+                && timeNumber(t[1 .. 3], 2, 2, 0, 14) && (t.length == 3 || timeNumber(t[3 .. 5], 2, 2, 0, 59))))
+            ++zones;
+        else {
+            const month = TIME_MONTHS.canFind(t), weekday = TIME_WEEKDAYS.canFind(t);
+            if (month && weekday) ++either;
+            else if (month) ++months;
+            else if (weekday) ++weekdays;
+            else return false;
+        }
+    }
+    if (times != 1 || halves > 1 || zones > 1) return false;
+    if (dates) return dates == 1 && !days && !years && !months && weekdays + either <= 1;
+    return days == 1 && years == 1 && months <= 1 && weekdays <= 1
+        && months + either >= 1 && months + weekdays + either <= 2;
+}
+
+/// Exactly one of CHECK's three answers, naming exactly `account`.
+MemoCheckState parseMemoCheck(AnopeGrammar g, const ref ServiceFrame f, string account, NickEq same) {
+    MemoCheckState r;
+    const unread = g.has(M_MEMO_CHECK_UNREAD, f);
+    const read = g.has(M_MEMO_CHECK_READ, f);
+    const none = g.has(M_MEMO_CHECK_NONE, f);
+    if (cast(int) unread + cast(int) read + cast(int) none != 1) return r;
+    string[] c;
+    if (!g.matches(unread ? M_MEMO_CHECK_UNREAD : read ? M_MEMO_CHECK_READ : M_MEMO_CHECK_NONE, f, c)
+            || c.length != (none ? 1 : 2)) return r;
+    if (!same(c[0], account)) {
+        r.otherRecipient = true;
+        return r;
+    }
+    if (!none) {
+        const sentAt = absoluteServiceTime(c[1]);
+        if (!absoluteTimeShape(sentAt)) return r;
+        r.sentAt = sentAt;
+        r.found = true;
+        r.unread = unread;
+    }
+    r.ok = true;
+    return r;
+}
+
+private Json memoCheckJson(string account, const MemoCheckState s) {
+    auto j = Json(["kind": Json("memoCheck"), "account": Json(account), "unread": Json(s.unread)]);
+    if (s.found) j["sentAt"] = Json(s.sentAt);
+    return j;
+}
+
+private Json memoCheckCanonical(string account, const MemoCheckState s) {
+    return memoCheckJson(account.toLower, s);
+}
+
+/// CHECK can prove there are no memos left. A different newest timestamp
+/// cannot prove the reviewed memo is gone: another connection can send one
+/// between CANCEL and CHECK, and CHECK cannot look past the newest memo.
+bool memoCancelProven(const MemoCheckState before, const MemoCheckState after) {
+    return before.ok && before.unread && after.ok && !after.found;
+}
+
+/// The canonical recipient account: a live target's own server-stated login,
+/// otherwise a NickServ registration. Answers the request itself on failure.
+private void resolveMemoAccount(ServicesTransaction txn, AnopeGrammar g, void delegate(string) done) {
+    const account = paramString(txn, "account");
+    const targetNick = paramString(txn, "targetNick");
+    if (targetNick.length) {
+        verifyServicesTarget(txn, account, targetNick, (bool ok) { if (ok) done(account); });
+        return;
+    }
+    const body_ = "INFO " ~ account;
+    if (!fitsOrReject(txn, body_)) return;
+    txn.frameOn(ServiceId.nickServ, readSpec(body_), (ServiceFrame f) {
+        if (readFailed(txn, f)) return;
+        auto info = parseNickInfo(g, f);
+        if (!info.recognized) {
+            ServiceStatus st;
+            string reason;
+            if (findRefusal(g, f, null, st, reason)) txn.complete(st, reason);
+            else txn.complete(ServiceStatus.unconfirmed, f.lines.length ? "unrecognized_reply" : "no_reply");
+            return;
+        }
+        if (!info.registered) {
+            txn.complete(ServiceStatus.rejected, "recipient_not_registered");
+            return;
+        }
+        if (!txn.sameNick(info.nick, account) || !info.account.length) {
+            txn.complete(ServiceStatus.unconfirmed, "account_unverified");
+            return;
+        }
+        done(info.account);
+    });
+}
+
+/// Fresh CHECK of `account`; answers the request itself on failure. Reply
+/// lines never become details: they name the recipient and the send time.
+private void readMemoCheck(ServicesTransaction txn, AnopeGrammar g, string account,
+        void delegate(MemoCheckState) done) {
+    const body_ = "CHECK " ~ account;
+    if (!fitsOrReject(txn, body_)) return;
+    txn.frame(readSpec(body_, memoArrivalRelease(g)), (ServiceFrame f) {
+        if (readFailed(txn, f)) return;
+        auto s = parseMemoCheck(g, f, account, &txn.sameNick);
+        if (s.ok) {
+            done(s);
+            return;
+        }
+        ServiceStatus st;
+        string reason;
+        if (s.otherRecipient) txn.complete(ServiceStatus.unconfirmed, "recipient_mismatch");
+        else if (findRefusal(g, f, MEMO_CHECK_REFUSALS, st, reason)) txn.complete(st, reason);
+        else txn.complete(ServiceStatus.unconfirmed, f.lines.length ? "unrecognized_reply" : "no_reply");
+    });
+}
+
+private void runMemoCheck(ServicesTransaction txn, AnopeGrammar g) {
+    requireHelp(txn, ServiceAction.memoCheck, () {
+        resolveMemoAccount(txn, g, (string account) {
+            readMemoCheck(txn, g, account, (MemoCheckState s) {
+                const revision = servicesRevision(txn, memoCheckCanonical(account, s));
+                readCapabilities(txn, [ServiceAction.memoCancel], (Json caps) {
+                    if (!s.unread)
+                        narrowCapability(caps, ServiceAction.memoCancel, "denied", "memo_not_cancelable");
+                    txn.complete(ServiceStatus.confirmed, "", memoCheckJson(account, s), revision, caps);
+                });
+            });
+        });
+    });
+}
+
+private void runMemoCancel(ServicesTransaction txn, AnopeGrammar g) {
+    // The read-back needs CHECK too: without it nothing is cancelled.
+    requireHelp(txn, ServiceAction.memoCheck, () {
+        requireHelp(txn, ServiceAction.memoCancel, () {
+            resolveMemoAccount(txn, g, (string account) {
+                readMemoCheck(txn, g, account, (MemoCheckState before) {
+                    if (!requireServicesRevision(txn, servicesRevision(txn, memoCheckCanonical(account, before)),
+                            memoCheckJson(account, before), Json.undefined)) return;
+                    if (!before.unread) {
+                        txn.complete(ServiceStatus.rejected, "memo_not_cancelable");
+                        return;
+                    }
+                    const body_ = "CANCEL " ~ account;
+                    if (!fitsOrReject(txn, body_)) return;
+                    txn.frame(writeSpec(txn, body_, ServiceFrameKind.ordinary, null, memoArrivalRelease(g)),
+                            (ServiceFrame f) {
+                        if (ambiguousWrite(txn, f)) return;
+                        ServiceStatus st;
+                        string reason;
+                        const acked = memoCancelled(g, f, account, &txn.sameNick);
+                        const refused = findRefusal(g, f, MEMO_CANCEL_REFUSALS, st, reason);
+                        if (acked && refused) return completeConflict(txn, null);
+                        if (refused) {
+                            txn.complete(st, reason);
+                            return;
+                        }
+                        if (!acked) {
+                            txn.complete(ServiceStatus.unconfirmed, f.outcome == ServiceFrameOutcome.completed
+                                ? (f.lines.length ? "unrecognized_reply" : "no_reply") : incompleteReason(f));
+                            return;
+                        }
+                        txn.frame(readSpec("CHECK " ~ account, memoArrivalRelease(g)), (ServiceFrame cf) {
+                            auto after = parseMemoCheck(g, cf, account, &txn.sameNick);
+                            if (cf.outcome != ServiceFrameOutcome.completed || !frameComplete(cf) || !after.ok) {
+                                txn.complete(ServiceStatus.unconfirmed, "readback_unavailable");
+                                return;
+                            }
+                            if (!memoCancelProven(before, after)) {
+                                txn.complete(ServiceStatus.unconfirmed, "readback_mismatch");
+                                return;
+                            }
+                            auto caps = Json.emptyObject;
+                            putServiceCapability(caps, ServiceAction.memoCancel, after.unread ? "allowed" : "denied",
+                                after.unread ? "" : "memo_not_cancelable");
+                            txn.complete(ServiceStatus.confirmed, "", memoCheckJson(account, after),
+                                servicesRevision(txn, memoCheckCanonical(account, after)), caps);
+                        });
+                    });
+                });
+            });
+        });
+    });
+}
+
+/// CANCEL ack naming exactly the recipient account.
+bool memoCancelled(AnopeGrammar g, const ref ServiceFrame f, string account, NickEq same) {
+    string[] c;
+    return g.matches(M_MEMO_CANCELLED, f, c) && c.length == 1 && same(c[0], account);
 }
 
 // ── MemoServ IGNORE / INFO / SET LIMIT ─────────────────────────────────────
@@ -4208,6 +4533,96 @@ unittest {
     assert(!memoDeletedAll(g, all), "channel ack is not the personal ack");
 }
 
+@("services identity: memo CHECK tells read, unread and none apart for one recipient")
+unittest {
+    NickEq same = (string a, string b) => testSame(a, b);
+    foreach (version_; [TEST_V21, "Anope-2.0.20 services.test"]) {
+        auto g = grammarFor(version_);
+        assert(g.supported);
+        auto uf = testFrame(["The last memo you sent to Bob (sent on Nov 16 12:00:00 2026 UTC (5 seconds ago)) has not yet been read."]);
+        auto unread = parseMemoCheck(g, uf, "bob", same);
+        assert(unread.ok && unread.found && unread.unread && unread.sentAt == "Nov 16 12:00:00 2026 UTC");
+        auto rf = testFrame(["The last memo you sent to Bob (sent on Nov 16 12:00:00 2026 UTC (9 seconds ago)) has been read."]);
+        auto read = parseMemoCheck(g, rf, "bob", same);
+        assert(read.ok && read.found && !read.unread && read.sentAt == unread.sentAt);
+        auto nf = testFrame(["Nick Bob doesn't have a memo from you."]);
+        auto none = parseMemoCheck(g, nf, "bob", same);
+        assert(none.ok && !none.found && !none.unread);
+
+        assert(memoCheckCanonical("Bob", unread) != memoCheckCanonical("bob", read), "being read makes a review stale");
+        assert(memoCheckCanonical("Bob", unread) != memoCheckCanonical("carol", unread), "the recipient is bound");
+        assert(memoCheckJson("Bob", none) == Json(["kind": Json("memoCheck"), "account": Json("Bob"),
+            "unread": Json(false)]), "nothing beyond the safe fields");
+
+        // Changed recipient, contradictory answers.
+        auto other = parseMemoCheck(g, uf, "carol", same);
+        assert(!other.ok && other.otherRecipient);
+        auto both = testFrame([uf.lines[0].text, rf.lines[0].text]);
+        assert(!parseMemoCheck(g, both, "bob", same).ok);
+    }
+}
+
+@("services identity: memo CHECK reads translations and wrapping, never unknown text")
+unittest {
+    auto g = grammarFor(TEST_V21);
+    NickEq same = (string a, string b) => testSame(a, b);
+    auto de = testFrame(["Die letzte Memo die Du zu bob gesendet hast (gesendet am Mo 16 Nov 2026 12:00:00 UTC (vor 5 Sekunden))",
+        "wurde nicht gelesen."]);
+    auto unread = parseMemoCheck(g, de, "bob", same);
+    assert(unread.ok && unread.unread && unread.sentAt == "Mo 16 Nov 2026 12:00:00 UTC");
+    auto deRead = testFrame(["Die letzte Memo die Du zu bob gesendet hast (gesendet am Mo 16 Nov 2026 12:00:00 UTC (jetzt))",
+        "wurde gelesen."]);
+    auto read = parseMemoCheck(g, deRead, "bob", same);
+    assert(read.ok && read.found && !read.unread);
+
+    foreach (text; ["Die letzte Memo die Du zu bob gesendet hast wurde vielleicht gelesen: geheim",
+            "The last memo you sent to bob (sent on (invalid timestamp) (now)) has not yet been read.",
+            "The last memo you sent to bob (sent on secret memo 123) has not yet been read.",
+            "The last memo you sent to bob (sent on Nov 16 12:00:00 2026 secret (now)) has not yet been read.",
+            "The last memo you sent to bob (sent on Nov 16 12:00 2026 UTC (now)) has not yet been read."]) {
+        auto bad = testFrame([text]);
+        auto r = parseMemoCheck(g, bad, "bob", same);
+        assert(!r.ok && !r.found && !r.unread && !r.sentAt.length, "unusable text yields no state and no text");
+    }
+}
+
+@("services identity: a memo time is a whole date and time and nothing else")
+unittest {
+    foreach (t; ["Nov 16 12:00:00 2026 UTC", "Mon Nov  6 12:00:00 2026", "Mon 16 Nov 2026 12:00:00 PM UTC",
+            "Montag, 16.11.2026, 12:00:00 CET", "mar. 17 mars 2026 12:00:00", "mar 17 mar 2026, 12:00:00",
+            "pon, 16 lis 2026, 12:00:00", "Lu 16 nov 2026 12:00:00 +0200", "Δευ 16 Νοε 2026 12:00:00 EET",
+            "Pzt 16 Kas 2026 12:00:00"])
+        assert(absoluteTimeShape(t), t);
+    foreach (t; ["", "secret memo 123", "Nov 16 12:00:00 2026 secret", "Nov 16 2026", "Nov 16 12:00 2026",
+            "Nov 16 25:00:00 2026", "Nov 45 12:00:00 2026", "Mon 16 12:00:00 2026", "Nov Dec 16 12:00:00 2026",
+            "Nov 16 12:00:00 12:00:01 2026", "16.13.2026, 12:00:00"])
+        assert(!absoluteTimeShape(t), t);
+}
+
+@("services identity: memo CANCEL needs its own ack and the reviewed memo gone")
+unittest {
+    auto g = grammarFor(TEST_V21);
+    NickEq same = (string a, string b) => testSame(a, b);
+    auto ack = testFrame(["Last memo to \x02Bob\x02 has been cancelled."]);
+    assert(memoCancelled(g, ack, "bob", same));
+    assert(!memoCancelled(g, ack, "carol", same), "another recipient's ack");
+    auto refused = testFrame(["No memo was cancelable."]);
+    ServiceStatus st;
+    string reason;
+    assert(!memoCancelled(g, refused, "bob", same));
+    assert(findRefusal(g, refused, MEMO_CANCEL_REFUSALS, st, reason)
+        && st == ServiceStatus.rejected && reason == "memo_not_cancelable");
+
+    const before = MemoCheckState(true, false, true, true, "Nov 16 12:00:00 2026 UTC");
+    assert(memoCancelProven(before, MemoCheckState(true)), "no memo left");
+    assert(!memoCancelProven(before, MemoCheckState(true, false, true, true, "Nov 16 12:00:01 2026 UTC")),
+        "a newer memo can hide the reviewed memo");
+    assert(!memoCancelProven(before, before), "the reviewed memo is still there");
+    assert(!memoCancelProven(before, MemoCheckState(true, false, true, false, before.sentAt)),
+        "it was read first, so an older memo was cancelled");
+    assert(!memoCancelProven(before, MemoCheckState.init), "an unreadable read-back proves nothing");
+}
+
 @("services identity: an accepted SET HIDE stays accepted-unverified")
 unittest {
     auto g = new AnopeGrammar(TEST_V21);
@@ -4341,6 +4756,70 @@ unittest {
     auto bob = parseNickInfo(g, other);
     assert(!privateInfoView(actor, bob, "bob", same));
     assert(!privateInfoView(ServicesActor(ServicesActorState.none, ""), info, "alice_", same));
+}
+
+@("services identity: INFO dates belong to the account and nick they name")
+unittest {
+    auto g = new AnopeGrammar(TEST_V21);
+    NickEq same = (string a, string b) => testSame(a, b);
+    auto f = testFrame(["Information about nick \x02alice\x02:", "Account: alice (ID: 7)",
+        "Account registered: Fri Dec 25 10:00:00 2020 (6 years ago)",
+        "Nick registered: Sat Dec 26 10:00:00 2020 (6 years ago)",
+        "Last seen: Thu 24 Dec 2026 09:00:00 AM UTC (1 day ago)",
+        "Last seen mask: ident@secret.example", "Last quit message: secret goodbye",
+        "Email address: alice@example.org", "VHost: secret.vhost", "Options: Protection"]);
+    auto info = parseNickInfo(g, f);
+    assert(info.accountRegistered == "Fri Dec 25 10:00:00 2020", "the account's date, not the nick's");
+    assert(info.lastSeen == "Thu 24 Dec 2026 09:00:00 AM UTC");
+    assert(accountDatesBound(info, "ALICE", true, same));
+    assert(!accountDatesBound(info, "bob", false, same), "INFO described another nick");
+    const sent = nickInfoJson(info, true).toString;
+    foreach (hidden; ["secret", "example.org", "Last seen", "Account registered"])
+        assert(!sent.canFind(hidden), hidden);
+    assert(sent.canFind("Protection"));
+
+    // A grouped nick answers for its account; a live target must match it.
+    auto grouped = testFrame(["Information about nick \x02al\x02:", "Account: alice (ID: 7)",
+        "Account registered: Fri Dec 25 10:00:00 2020 (6 years ago)"]);
+    auto al = parseNickInfo(g, grouped);
+    assert(accountDatesBound(al, "al", false, same) && !accountDatesBound(al, "al", true, same));
+    auto unnamed = testFrame(["Information about nick \x02alice\x02:",
+        "Account registered: Fri Dec 25 10:00:00 2020 (6 years ago)"]);
+    auto noAccount = parseNickInfo(g, unnamed);
+    assert(!accountDatesBound(noAccount, "alice", false, same), "no account was named");
+
+    // Italian rows and dates.
+    auto it = testFrame(["Information about nick \x02alice\x02:", "Account: alice (ID: 7)",
+        "Account registrato: ven 25 dic 2020, 10:00:00, UTC (6 anni fa)",
+        "Nick registrato: sab 26 dic 2020, 10:00:00, UTC (6 anni fa)",
+        "Ultimo accesso: gio 24 dic 2026, 09:00:00, UTC (1 giorno fa)"]);
+    auto itInfo = parseNickInfo(g, it);
+    assert(itInfo.accountRegistered == "ven 25 dic 2020, 10:00:00, UTC");
+    assert(itInfo.lastSeen == "gio 24 dic 2026, 09:00:00, UTC");
+}
+
+@("services identity: INFO dates are omitted unless exactly stated")
+unittest {
+    auto g = new AnopeGrammar(TEST_V21);
+    enum head = "Information about nick \x02alice\x02:";
+    enum acct = "Account: alice (ID: 7)";
+    foreach (rows; [["Nick registered: Fri Dec 25 10:00:00 2020 (6 years ago)"],
+            ["Account registered: (invalid timestamp) (6 years ago)", "Last seen: (invalid timestamp) (now)"],
+            ["Account registered: secret words (6 years ago)", "Last seen: Fri Dec 25 10:00:00 2020 from secret.example (now)"],
+            ["Account registered: Fri Dec 25 10:00:00 2020 (now)", "Account registered: Sat Dec 26 10:00:00 2020 (now)"]]) {
+        auto f = testFrame([head, acct] ~ rows);
+        auto info = parseNickInfo(g, f);
+        assert(info.registered && !info.accountRegistered.length && !info.lastSeen.length, rows[0]);
+    }
+    // Free text of an online user cannot add a last-seen time.
+    auto online = testFrame([head, "alice is currently online.", acct,
+        "Greet: hello", "Last seen: Fri Dec 25 10:00:00 2020 (now)"]);
+    auto here = parseNickInfo(g, online);
+    assert(here.online && !here.lastSeen.length);
+    // 2.0 dates the nick, never the account.
+    auto old = testFrame(["alice is Alice", "Account: alice", "Registered: Dec 25 10:00:00 2020 UTC (6 years ago)"]);
+    auto oldInfo = parseNickInfo(new AnopeGrammar(TEST_V20), old);
+    assert(oldInfo.registered && !oldInfo.accountRegistered.length && !oldInfo.lastSeen.length);
 }
 
 @("services identity: memo READ never returns partial, foreign or ambiguous text")

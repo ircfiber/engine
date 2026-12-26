@@ -1773,6 +1773,8 @@ version (ServicesWireHarness) {
         void markerChanged() {}
         void adoptOwnAccount(string a) { who = ServicesActor(ServicesActorState.account, a); }
         bool ownChannelStatus(string, out string p) { p = ""; return false; }
+        bool channelMember(string, string, out string p) { return false; }
+        bool clientBanListPending(string) { return false; }
         bool managedNetwork() { return false; }
     }
 

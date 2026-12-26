@@ -258,6 +258,82 @@ private enum string M_GREET_OFF = "Greet mode is now \x02off\x02 on channel %s."
 private enum string M_FANTASY_ON = "Fantasy mode is now \x02on\x02 on channel %s.";
 private enum string M_FANTASY_OFF = "Fantasy mode is now \x02off\x02 on channel %s.";
 
+// cs_set.cpp / cs_list.cpp options as INFO and SET print them
+private enum string K_BAN_TYPE = "Ban type";
+private struct ChannelSetting {
+    /// Wire name (`ChannelOption`).
+    string name;
+    /// Entry of INFO's Options row.
+    string shown;
+    string on;
+    string off;
+}
+private immutable ChannelSetting[] CHANNEL_SETTINGS = [
+    ChannelSetting("restricted", "Restricted access", "Restricted access option for %s is now \x02on\x02.",
+        "Restricted access option for %s is now \x02off\x02."),
+    ChannelSetting("secureOps", "Secure ops", "Secure ops option for %s is now \x02on\x02.",
+        "Secure ops option for %s is now \x02off\x02."),
+    ChannelSetting("peace", "Peace", "Peace option for %s is now \x02on\x02.",
+        "Peace option for %s is now \x02off\x02."),
+    ChannelSetting("persist", "Persistent", "Channel \x02%s\x02 is now persistent.",
+        "Channel \x02%s\x02 is no longer persistent."),
+    ChannelSetting("privateChannel", "Private", "Private option for %s is now \x02on\x02.",
+        "Private option for %s is now \x02off\x02."),
+    ChannelSetting("signKick", "Signed kicks", "Signed kick option for %s is now \x02on\x02.",
+        "Signed kick option for %s is now \x02off\x02."),
+];
+/// Options which the menu does not offer but INFO may list beside them.
+private immutable string[] OTHER_SETTINGS = [O_TOPIC_RETENTION, O_TOPIC_LOCK, "Secure founder", "No expiry",
+    "Keep modes", "No auto-op", "Chanstats", "Security"];
+private enum string M_SIGNKICK_LEVEL_21 = "Signed kick option for %s is now \x02on\x02, but depends of the "
+    ~ "level of the user that is using the command.";
+private enum string M_SIGNKICK_LEVEL_20 = "Signed kick option for %s is now \x02on\x02, but depends of the\n"
+    ~ "level of the user that is using the command.";
+private enum string M_PERSIST_UNAVAILABLE = "ChanServ is required to enable persist on this network.";
+
+// cs_entrymsg.cpp
+private enum string M_ENTRY_HEADER = "Entry message list for \x02%s\x02:";
+private enum string M_ENTRY_EMPTY = "Entry message list for \x02%s\x02 is empty.";
+private enum string M_ENTRY_END = "End of entry message list.";
+private enum string M_ENTRY_FULL = "The entry message list for \x02%s\x02 is full.";
+private enum string M_ENTRY_ADDED = "Entry message added to \x02%s\x02";
+private enum string M_ENTRY_DELETED = "Entry message \x02%i\x02 for \x02%s\x02 deleted.";
+private enum string M_ENTRY_NOT_FOUND = "Entry message \x02%s\x02 not found on channel \x02%s\x02.";
+private enum string F_ENTRY_ROW = "{number}: {message} -- created by {creator} at {created}";
+
+// cs_sync.cpp / cs_clone.cpp / cs_updown.cpp / cs_invite.cpp
+private enum string M_SYNCED = "All user modes on \x02%s\x02 have been synced.";
+private enum string M_CLONED_ACCESS = "%d access entries from \x02%s\x02 have been cloned to \x02%s\x02.";
+private enum string M_CLONED_AKICK = "All akick entries from \x02%s\x02 have been cloned to \x02%s\x02.";
+private enum string M_CLONED_LEVELS = "All level entries from \x02%s\x02 have been cloned into \x02%s\x02.";
+private enum string M_TRY_LATER = "The \x02%s\x02 command is temporarily unavailable. Please try again later.";
+private enum string M_NOT_ON_CHAN = "\x02%s\x02 is not currently on channel %s.";
+private enum string M_MUST_BE_IN = "You must be in \x02%s\x02 to use this command.";
+private enum string M_INVITED = "\x02%s\x02 has been invited to \x02%s\x02.";
+private enum string M_ALREADY_IN = "\x02%s\x02 is already in \x02%s\x02!";
+
+// cs_seen.cpp: every form names the last host, and most name a channel or quote a message.
+private immutable string[] M_NOT_SEEN = ["I have not seen %s.", "Sorry, I have not seen %s."];
+private enum string M_SEEN_SERVICE = "%s is a client on services.";
+private enum string M_SEEN_SELF = "You might see yourself in the mirror, %s.";
+private enum string M_SEEN_LONG_21 = "Nick too long, max length is %zu characters.";
+private enum string M_SEEN_LONG_20 = "Nick too long, max length is %u characters.";
+/// The only two forms which print an absolute time.
+private enum string M_SEEN_CONNECT = "%s (%s) was last seen connecting %s ago (%s)%s";
+private enum string M_SEEN_QUIT = "%s (%s) was last seen quitting (%s) %s ago (%s).";
+private immutable string[] M_SEEN = [M_SEEN_CONNECT, M_SEEN_QUIT,
+    "%s (%s) was last seen changing nick to %s %s ago%s",
+    "%s (%s) was last seen changing nick from %s to %s %s ago%s",
+    "%s (%s) was last seen joining a secret channel %s ago%s",
+    "%s (%s) was last seen joining %s %s ago%s",
+    "%s (%s) was last seen parting a secret channel %s ago%s",
+    "%s (%s) was last seen parting %s %s ago%s",
+    "%s (%s) was kicked from a secret channel %s ago%s",
+    "%s (%s) was kicked from %s (\"%s\") %s ago%s"];
+
+// bs_control.cpp
+private enum string M_BOT_NOT_ON_CHAN = "Bot is not on channel \x02%s\x02.";
+
 // botserv: our relay, hosted-bot and multi-bot modules. InfoFormatter translates
 // every key and value which is in the catalog, whichever module put it there.
 private enum string K_RELAY = "Relay";
@@ -611,6 +687,11 @@ private struct ChannelSnapshot {
     bool optionsRead;
     bool keepTopic;
     bool topicLock;
+    /// INFO printed the rows it keeps for INFO holders and every entry of its
+    /// Options row was understood: only then does an absent option mean off.
+    bool settingsShown;
+    /// `CHANNEL_SETTINGS` names listed as set. SIGNKICK ON and LEVEL look the same.
+    bool[string] settings;
     string modeLockInfo;
     // STATUS
     bool statusRead;
@@ -837,7 +918,35 @@ private void parseInfo(AnopeGrammar g, ServicesTransaction txn, const string[] s
             if (isVariant(g, O_TOPIC_LOCK, o)) s.topicLock = true;
         }
     }
+    parseSettings(g, rest, found, options, s);
     s.infoRead = true;
+}
+
+private void parseSettings(AnopeGrammar g, const string[] rows, bool listed, string options,
+        ref ChannelSnapshot s) {
+    bool full;
+    g.infoValueIn(K_BAN_TYPE, rows, full);
+    // A duplicated or contested Options row is reported as absent.
+    bool understood = listed || !rows.any!(l => isInfoRow(g, K_OPTIONS, l));
+    if (listed) {
+        foreach (o; options.split(',')) {
+            bool known = OTHER_SETTINGS.any!(id => isVariant(g, id, o));
+            foreach (setting; CHANNEL_SETTINGS)
+                if (isVariant(g, setting.shown, o)) {
+                    s.settings[setting.name] = true;
+                    known = true;
+                }
+            if (!known) understood = false;
+        }
+    }
+    s.settingsShown = full && understood;
+}
+
+private bool isInfoRow(AnopeGrammar g, string key, string line) {
+    const text = line.stripLeft;
+    foreach (v; g.variants(key))
+        if (text.startsWith(v) && text[v.length .. $].stripLeft.startsWith(":")) return true;
+    return false;
 }
 
 private void parseStatus(AnopeGrammar g, const string[] seg, ref ChannelSnapshot s) {
@@ -1871,6 +1980,8 @@ private Json infoCapabilities(ServicesTransaction txn, const ref ChannelSnapshot
     putCap(caps, ServiceAction.channelTopicSet, registeredPriv(s, a, "TOPIC"));
     putCap(caps, ServiceAction.channelTopicLock, registeredPriv(s, a, "TOPIC"));
     putCap(caps, ServiceAction.channelKeepTopic, registeredPriv(s, a, "SET"));
+    foreach (change; [LiveChange.sync, LiveChange.up, LiveChange.down, LiveChange.invite])
+        putCap(caps, liveAction(change), liveCap(txn, s, a, change));
     return caps;
 }
 
@@ -2006,6 +2117,10 @@ private void completeChannel(ServicesTransaction txn, ServiceStatus status, stri
         ServiceAction.relayStatus, ServiceAction.relayPair, ServiceAction.relayApprove,
         ServiceAction.relayDirection, ServiceAction.relayPause, ServiceAction.relayResume,
         ServiceAction.relayDisconnect,
+        ServiceAction.channelEntryMessageAdd, ServiceAction.channelEntryMessageRemove,
+        ServiceAction.channelSync, ServiceAction.channelClone, ServiceAction.channelUp,
+        ServiceAction.channelDown, ServiceAction.channelInvite,
+        ServiceAction.botSay, ServiceAction.botAct,
     ];
     const generation = txn.capabilityGeneration();
     void finish(Json resultView, Json resultCaps) {
@@ -2046,8 +2161,13 @@ private void completeChannel(ServicesTransaction txn, ServiceStatus status, stri
 /// strict proof immediately before constructing its mutating frame. No HELP
 /// query is inferred from the outgoing (potentially secret-bearing) body.
 private void channelWrite(ServicesTransaction txn, ServiceAction action, string provider, string tier,
-        string body, ServiceFrameKind kind, ServiceFrameDone done, ServiceFrameTerminal terminal = null) {
-    void send() { txn.frame(writeSpec(txn, body, kind, terminal), done); }
+        string body, ServiceFrameKind kind, ServiceFrameDone done, ServiceFrameTerminal terminal = null,
+        bool delegate(const ref ServiceEffect) matchEffect = null) {
+    void send() {
+        auto spec = writeSpec(txn, body, kind, terminal);
+        spec.matchEffectMessage = matchEffect;
+        txn.frame(spec, done);
+    }
     if (anopeRelease(txn.endpoint.version_) != AnopeRelease.unknown) { send(); return; }
     const generation = txn.capabilityGeneration();
     readServicesActionHelp(txn, txn.endpoint.service, action, (HelpEvidence help) {
@@ -2236,10 +2356,53 @@ private bool topicObserved(ServicesTransaction txn, const ref ServiceFrame f, st
 
 /// nick!ident@host equality (casemapped nick, exact ident, host ASCII-fold).
 private bool samePrefix(ServicesTransaction txn, string a, string b) {
+    return samePrefix(&txn.sameNick, a, b);
+}
+
+private bool samePrefix(bool delegate(string, string) sameNick, string a, string b) {
     auto ab = a.indexOf('!'), aa = a.indexOf('@'), bb = b.indexOf('!'), ba = b.indexOf('@');
     if (ab <= 0 || aa <= ab || bb <= 0 || ba <= bb) return false;
-    return txn.sameNick(a[0 .. ab], b[0 .. bb]) && a[ab + 1 .. aa] == b[bb + 1 .. ba]
+    return sameNick(a[0 .. ab], b[0 .. bb]) && a[ab + 1 .. aa] == b[bb + 1 .. ba]
         && icmp(a[aa + 1 .. $], b[ba + 1 .. $]) == 0;
+}
+
+/// Live identity of `bot` as a client of the verified services server, or
+/// `ServicesWhois.init`.
+private void whoisServicesBot(ServicesTransaction txn, string bot, void delegate(ServicesWhois) done) {
+    txn.whois(bot, (ServicesWhois who) {
+        if (!who.nick.length) who.nick = bot;
+        const proven = who.complete && who.present && txn.sameNick(who.nick, bot)
+            && icmp(who.server, txn.endpoint.server) == 0 && who.ident.length && who.host.length;
+        done(proven ? who : ServicesWhois.init);
+    });
+}
+
+/// `nick!ident@host` of the assigned bot; completes the request when it
+/// cannot be proven.
+private void verifyAssignedBot(ServicesTransaction txn, string bot, void delegate(string prefix) done) {
+    whoisServicesBot(txn, bot, (ServicesWhois who) {
+        if (!who.present) {
+            txn.complete(ServiceStatus.unavailable, "assigned_bot_unverified");
+            return;
+        }
+        done(who.nick ~ "!" ~ who.ident ~ "@" ~ who.host);
+    });
+}
+
+/// The bot through which ChanServ acts on `channel` (`ChannelInfo::WhoSends`),
+/// for a ChanServ or BotServ transaction. `ServicesWhois.init` when there is
+/// none or it cannot be proven; never completes the request.
+void resolveVerifiedChannelBot(ServicesTransaction txn, string channel, void delegate(ServicesWhois) done) {
+    auto g = grammarFor(txn.endpoint.version_);
+    auto body = "INFO " ~ channel;
+    if (!g.supported || !txn.fits(body)) { done(ServicesWhois.init); return; }
+    txn.frameOn(ServiceId.botServ, readSpec([body]), (ServiceFrame f) {
+        BotState b;
+        if (frameComplete(f)) b = parseBotInfo(g, n => sameChannel(txn, n, channel), &txn.sameNick, f);
+        // Services never speak through a hosted bot.
+        if (!b.read || !b.assigned.length || b.presence.length) { done(ServicesWhois.init); return; }
+        whoisServicesBot(txn, b.assigned, done);
+    });
 }
 
 /// Topic text Anope would re-join differently: its command parser splits on
@@ -2463,14 +2626,7 @@ private final class ChannelTopicSetOperation : ChannelOperation {
                     write("");
                     return;
                 }
-                txn.whois(b.assigned, (ServicesWhois who) {
-                    if (!who.complete || !who.present || !txn.sameNick(who.nick.length ? who.nick : b.assigned, b.assigned)
-                            || icmp(who.server, txn.endpoint.server) != 0 || !who.ident.length || !who.host.length) {
-                        txn.complete(ServiceStatus.unavailable, "assigned_bot_unverified");
-                        return;
-                    }
-                    write(b.assigned ~ "!" ~ who.ident ~ "@" ~ who.host);
-                });
+                verifyAssignedBot(txn, b.assigned, &write);
             });
         });
     }
@@ -3098,6 +3254,75 @@ private final class ChannelAkickChangeOperation : ChannelOperation {
     }
 }
 
+// ── Moderation support ────────────────────────────────────────────────────
+
+/// What ChanServ says about the actor on one channel. `granted` is any access
+/// of their own; ChanServ still authorizes each command itself.
+struct ModerationAccess {
+    bool read;
+    bool registered;
+    bool granted;
+    string reason;
+}
+
+void readModerationAccess(ServicesTransaction txn, string channel, void delegate(ModerationAccess) done) {
+    auto g = grammarFor(txn.endpoint.version_);
+    if (!g.supported || !channelFits(txn, channel)) { done(ModerationAccess(false, false, false, "unsupported_version")); return; }
+    readSnapshot(txn, g, channel, Part.info | Part.status, false, (ChannelSnapshot s, ServiceFrame f) {
+        ModerationAccess access;
+        access.registered = s.registered;
+        access.granted = s.registered && (s.statusFounder || s.statusSuper || s.statusEntries.length
+            || s.founder.length && txn.sameNick(s.founder, txn.actor.account));
+        access.read = frameComplete(f) && s.infoRead && (!s.registered || access.granted || s.statusNone || s.statusDenied);
+        if (!access.read) access.reason = f.reason.length ? f.reason : "channel_state_unknown";
+        done(access);
+    });
+}
+
+/// Adds one permanent AKICK and proves it by the exact list row. `done` gets
+/// the outcome; nothing was sent unless it is confirmed or unconfirmed.
+void addModerationAkick(ServicesTransaction txn, string channel, string mask, string reason,
+        bool delegate() preflight, void delegate(ServiceStatus, string) done) {
+    auto g = grammarFor(txn.endpoint.version_);
+    auto body = "AKICK " ~ channel ~ " ADD " ~ mask ~ (reason.length ? " " ~ reason : "");
+    // DoAdd parses '#' as a realname, which would consume the reason.
+    if (mask.canFind('#')) { done(ServiceStatus.rejected, "realname_mask_unsupported"); return; }
+    if (!txn.fits(body)) { done(ServiceStatus.rejected, "line_too_long"); return; }
+    readSnapshot(txn, g, channel, Part.akick, false, (ChannelSnapshot s, ServiceFrame f) {
+        if (s.akicksDenied) { done(ServiceStatus.rejected, "access_denied"); return; }
+        if (!frameComplete(f) || !s.akicksRead) {
+            done(ServiceStatus.unavailable, f.reason.length ? f.reason : "akick_list_unreadable");
+            return;
+        }
+        foreach (r; s.akicks)
+            if (icmp(r.mask, mask) == 0) { done(ServiceStatus.rejected, "already_set"); return; }
+        auto spec = writeSpec(txn, body, ServiceFrameKind.ordinary);
+        spec.preflight = preflight;
+        txn.frame(spec, (ServiceFrame w) {
+            auto ack = classify(g, servicePlainLines(w), [
+                AckRule(M_AKICK_ADDED, AckKind.accepted, ""), AckRule(M_AKICK_ENFORCED, AckKind.info, ""),
+                AckRule(M_AKICK_EXISTS, AckKind.rejected, "already_set"),
+                AckRule(M_AKICK_LIMIT_21, AckKind.rejected, "akick_limit"),
+                AckRule(M_AKICK_LIMIT_20, AckKind.rejected, "akick_limit"),
+                AckRule(M_CHAN_EXCEPTED, AckKind.rejected, "excepted")]);
+            if (!frameComplete(w)) {
+                done(ServiceStatus.unconfirmed, w.reason.length ? w.reason : "frame_incomplete");
+                return;
+            }
+            if (ack.state == "rejected") {
+                done(ServiceStatus.rejected, ack.reason == "denied" ? "access_denied" : ack.reason);
+                return;
+            }
+            readSnapshot(txn, g, channel, Part.akick, false, (ChannelSnapshot rb, ServiceFrame rf) {
+                size_t rows;
+                foreach (r; rb.akicks) if (icmp(r.mask, mask) == 0) ++rows;
+                const proven = ack.state == "accepted" && frameComplete(rf) && rb.akicksRead && rows == 1;
+                done(proven ? ServiceStatus.confirmed : ServiceStatus.unconfirmed, proven ? "" : "readback_mismatch");
+            });
+        });
+    });
+}
+
 // ── BotServ ───────────────────────────────────────────────────────────────
 
 private struct BotState {
@@ -3497,7 +3722,8 @@ private final class BotInfoOperation : ChannelOperation {
                     return;
                 }
                 auto view = botView(channel, b);
-                completeChannel(txn, ServiceStatus.confirmed, "", view, servicesRevision(txn, view), botCapabilities(s, a, b));
+                completeChannel(txn, ServiceStatus.confirmed, "", view, servicesRevision(txn, view),
+                    botMenuCapabilities(txn, s, a, b));
             });
         });
     }
@@ -3690,8 +3916,984 @@ private final class BotChangeOperation : ChannelOperation {
                         }
                         auto view = botView(channel, rb);
                         completeWrite(txn, ack, ok, ok && expected, changed, view, servicesRevision(txn, view),
-                            botCapabilities(s, a, rb), details);
+                            botMenuCapabilities(txn, s, a, rb), details);
                     });
+                });
+            });
+        });
+    }
+}
+
+// ── Channel menu: shared outcomes ─────────────────────────────────────────
+
+/// As `completeIncomplete`, without the reply lines: these commands echo
+/// message text, hosts and channel names.
+private void completePrivate(ServicesTransaction txn, ServiceFrame f) {
+    f.lines = null;
+    completeIncomplete(txn, f);
+}
+
+/// An acknowledgement counts only when it is the single one and names what
+/// was asked for.
+private Ack boundAck(Ack ack, bool delegate(string[]) names) {
+    if (ack.accepted.length && (ack.accepted.length != 1 || !names(ack.accepted[0]))) {
+        ack.state = "unknown";
+        ack.reason = "unrecognised_reply";
+    }
+    return ack;
+}
+
+/// Result of a command which leaves no saved state to read back: the
+/// acknowledgement or the matched live event is the whole proof.
+private void completeLive(ServicesTransaction txn, Ack ack, Json view, Json caps) {
+    completeWrite(txn, ack, true, ack.state == "accepted", false, view, servicesRevision(txn, view), caps, null);
+}
+
+// ── ChanServ: channel options ─────────────────────────────────────────────
+
+/// "on", "off", or "" when INFO does not say. `offered` are the options whose
+/// SET command exists.
+private string settingValue(const ref ChannelSnapshot s, const string[] offered, string name) {
+    if (s.settings.get(name, false)) return name == "signKick" ? "" : "on";
+    return s.settingsShown && offered.canFind(name) ? "off" : "";
+}
+
+private Json settingsView(const ref ChannelSnapshot s, const string[] offered) {
+    auto options = Json.emptyObject;
+    foreach (setting; CHANNEL_SETTINGS) {
+        const value = settingValue(s, offered, setting.name);
+        if (value.length) options[setting.name] = Json(value);
+    }
+    auto j = Json.emptyObject;
+    j["kind"] = Json("channelOptions");
+    j["channel"] = Json(s.channel);
+    j["options"] = options;
+    return j;
+}
+
+/// Only what INFO said, so the review does not depend on HELP.
+private Json settingsBasis(const ref ChannelSnapshot s) {
+    auto set = Json.emptyArray;
+    foreach (setting; CHANNEL_SETTINGS) if (s.settings.get(setting.name, false)) set ~= Json(setting.name);
+    auto j = Json.emptyObject;
+    j["kind"] = Json("channelOptions");
+    j["channel"] = Json(s.channel);
+    j["registered"] = Json(s.registered);
+    j["shown"] = Json(s.settingsShown);
+    j["set"] = set;
+    return j;
+}
+
+private Json settingsCapabilities(const ref ChannelSnapshot s, const ref Authority a, const string[] offered) {
+    auto caps = Json.emptyObject;
+    putCap(caps, ServiceAction.channelOptionList, Cap("allowed", ""));
+    auto cap = registeredPriv(s, a, "SET");
+    if (channelCapRequestable(cap) && !offered.length) cap = Cap("unknown", "help_unavailable");
+    putCap(caps, ServiceAction.channelOptionSet, cap);
+    return caps;
+}
+
+private enum string SETTINGS_FACT = "anope.channel_settings";
+
+/// Options whose own `HELP SET <option>` proves the command. A complete
+/// answer cannot change while these services run, so it is asked once.
+private void offeredSettings(ServicesTransaction txn, size_t i, string[] offered, void delegate(string[]) done) {
+    if (!i) {
+        auto known = txn.serviceFact(SETTINGS_FACT);
+        if (known.length) { done(known); return; }
+    }
+    if (i >= CHANNEL_SETTINGS.length) {
+        if (offered.length == CHANNEL_SETTINGS.length) txn.rememberServiceFact(SETTINGS_FACT, offered);
+        done(offered);
+        return;
+    }
+    const name = CHANNEL_SETTINGS[i].name;
+    readServicesActionHelp(txn, txn.endpoint.service, ServiceAction.channelOptionSet, (HelpEvidence help) {
+        offeredSettings(txn, i + 1, help.state == "allowed" ? offered ~ name : offered, done);
+    }, name);
+}
+
+private Ack settingAck(AnopeGrammar g, bool delegate(string) isChannel, const ServiceFrame w,
+        string name, string value) {
+    Ack ack;
+    string[] caps;
+    if (!g.v21 && value == "level" && g.matches(M_SIGNKICK_LEVEL_20, w, caps)) {
+        ack.state = "accepted";
+        ack.accepted = [caps];
+    } else {
+        string id = M_SIGNKICK_LEVEL_21;
+        if (value != "level")
+            foreach (setting; CHANNEL_SETTINGS)
+                if (setting.name == name) id = value == "on" ? setting.on : setting.off;
+        ack = classify(g, servicePlainLines(w), [AckRule(id, AckKind.accepted, ""),
+            AckRule(M_PERSIST_UNAVAILABLE, AckKind.rejected, "persist_unavailable")]);
+    }
+    return boundAck(ack, (string[] c) => c.length == 1 && isChannel(c[0].strip));
+}
+
+private final class ChannelSettingsListOperation : ChannelOperation {
+    void run(ServicesTransaction txn) {
+        AnopeGrammar g;
+        string channel;
+        if (!prologue(txn, g, channel)) return;
+        readAuthorized(txn, g, channel, 0, false, (ChannelSnapshot s, Authority a, ServiceFrame f) {
+            if (!frameComplete(f) || !s.infoRead) { readFailed(txn, s, f); return; }
+            if (!s.registered) { txn.complete(ServiceStatus.rejected, "channel_unregistered"); return; }
+            offeredSettings(txn, 0, null, (string[] offered) {
+                completeChannel(txn, ServiceStatus.confirmed, "", settingsView(s, offered),
+                    servicesRevision(txn, settingsBasis(s)), settingsCapabilities(s, a, offered));
+            });
+        });
+    }
+}
+
+private final class ChannelSettingSetOperation : ChannelOperation {
+    void run(ServicesTransaction txn) {
+        AnopeGrammar g;
+        string channel;
+        if (!prologue(txn, g, channel)) return;
+        auto name = serviceParam(txn, "option");
+        auto value = serviceParam(txn, "value");
+        readAuthorized(txn, g, channel, 0, false, (ChannelSnapshot s, Authority a, ServiceFrame f) {
+            if (!frameComplete(f) || !s.infoRead) { readFailed(txn, s, f); return; }
+            if (!requireServicesRevision(txn, servicesRevision(txn, settingsBasis(s)))) return;
+            auto cap = registeredPriv(s, a, "SET");
+            if (!channelCapRequestable(cap)) { completeCap(txn, cap); return; }
+            offeredSettings(txn, 0, null, (string[] offered) {
+                if (!offered.canFind(name)) { completeCap(txn, Cap("unsupported", "option_unavailable")); return; }
+                if (settingValue(s, offered, name) == value) {
+                    txn.complete(ServiceStatus.rejected, "unchanged");
+                    return;
+                }
+                auto body = "SET " ~ servicesChannelOptionName(name) ~ " " ~ channel ~ " " ~ value.toUpper;
+                if (!txn.fits(body)) { txn.complete(ServiceStatus.rejected, "line_too_long"); return; }
+                channelWrite(txn, ServiceAction.channelOptionSet, name, "", body, ServiceFrameKind.ordinary,
+                        (ServiceFrame w) {
+                    if (!frameComplete(w)) { completePrivate(txn, w); return; }
+                    auto ack = settingAck(g, (string n) => sameChannel(txn, n, channel), w, name, value);
+                    readAuthorized(txn, g, channel, 0, false, (ChannelSnapshot rb, Authority ra, ServiceFrame rf) {
+                        const ok = frameComplete(rf) && rb.infoRead && rb.registered;
+                        const set = rb.settings.get(name, false);
+                        const expected = value == "off" ? !set && rb.settingsShown : set;
+                        auto view = settingsView(rb, offered);
+                        // INFO cannot tell ON from LEVEL; the reply just did.
+                        if (name == "signKick" && set && ack.state == "accepted")
+                            view["options"][name] = Json(value);
+                        completeWrite(txn, ack, ok, expected, ok && set != s.settings.get(name, false), view,
+                            servicesRevision(txn, settingsBasis(rb)), settingsCapabilities(rb, ra, offered), null);
+                    });
+                });
+            });
+        });
+    }
+}
+
+// ── ChanServ: entry messages ──────────────────────────────────────────────
+
+private struct EntryMessage {
+    uint number;
+    string text;
+    string creator;
+    string created;
+
+    bool sameAs(const ref EntryMessage o) const {
+        return text == o.text && creator == o.creator && created == o.created;
+    }
+}
+
+private struct EntryList {
+    /// "" = the whole list was read.
+    string problem;
+    EntryMessage[] messages;
+    /// The reply exactly as sent. `messages` lost formatting and the places
+    /// where lines were wrapped. Only for the revision, never shown.
+    string[] raw;
+}
+
+/// `ENTRYMSG #c LIST`. In the fixed layout Created holds spaces, so the text
+/// starts where the header's last column does; 2.1 wraps long texts.
+private EntryList parseEntryMessages(AnopeGrammar g, bool delegate(string) isChannel, const string[] lines) {
+    EntryList list;
+    EntryList bad(string problem) { return EntryList(problem); }
+    const fail = segmentFailure(g, lines);
+    if (fail.length) return bad(lines.length > 1 ? "unrecognised_reply" : fail);
+    string[] caps;
+    size_t used;
+    if (matchAt(g, M_ENTRY_EMPTY, lines, 0, caps, used))
+        return used == lines.length && caps.length && isChannel(caps[0].strip) ? list : bad("unrecognised_reply");
+    if (!matchAt(g, M_ENTRY_HEADER, lines, 0, caps, used) || !caps.length || !isChannel(caps[0].strip))
+        return bad("unrecognised_reply");
+    if (lines.length <= used || !lineIs(g, M_ENTRY_END, lines[$ - 1])) return bad("entries_unterminated");
+    auto rows = lines[used .. $ - 1];
+    while (rows.length && !rows[0].strip.length) rows = rows[1 .. $];
+    if (!rows.length) return bad("entries_unparsed");
+
+    if (!isHeaderRow(g, "Number", rows[0])) {
+        if (!g.v21) return bad("entries_unparsed");
+        bool ambiguous;
+        auto found = g.occurrencesIn([F_ENTRY_ROW], rows, ambiguous);
+        if (ambiguous || !found.length || found[0].line != 0) return bad("entries_unparsed");
+        foreach (i, m; found) {
+            EntryMessage e;
+            if (m.captures.length != 4 || !parseUint(m.captures[0], e.number) || e.number != i + 1)
+                return bad("entries_unparsed");
+            e.text = m.captures[1];
+            e.creator = m.captures[2];
+            e.created = m.captures[3];
+            // The rest of a date which was wrapped.
+            const end = i + 1 < found.length ? found[i + 1].line : rows.length;
+            foreach (l; rows[m.line + m.lines .. end]) {
+                if (l.startsWith((i + 2).to!string ~ ": ")) return bad("entries_unparsed");
+                e.created ~= " " ~ l;
+            }
+            list.messages ~= e;
+        }
+        return list;
+    }
+
+    size_t offset;
+    foreach (v; g.variants("Message"))
+        if (rows[0].endsWith("  " ~ v) && (!offset || rows[0].length - v.length < offset))
+            offset = rows[0].length - v.length;
+    if (!offset) return bad("entries_unparsed");
+    foreach (l; rows[1 .. $]) {
+        if (!l.strip.length) continue;
+        EntryMessage e;
+        if (l.length > offset && l[offset - 2 .. offset] == "  ") {
+            const columns = l[0 .. offset];
+            auto t = tokens(columns);
+            if (t.length >= 3 && parseUint(t[0], e.number)) {
+                if (e.number != list.messages.length + 1) return bad("entries_unparsed");
+                e.creator = t[1];
+                e.created = restAfter(columns, 2);
+                e.text = l[offset .. $];
+                list.messages ~= e;
+                continue;
+            }
+        }
+        if (!g.v21 || !list.messages.length) return bad("entries_unparsed");
+        list.messages[$ - 1].text ~= " " ~ l;
+    }
+    return list.messages.length ? list : bad("entries_unparsed");
+}
+
+private Json entriesView(string channel, const ref EntryList list) {
+    auto messages = Json.emptyArray;
+    foreach (ref m; list.messages) {
+        auto e = Json.emptyObject;
+        e["number"] = Json(m.number);
+        e["text"] = Json(m.text);
+        messages ~= e;
+    }
+    auto j = Json.emptyObject;
+    j["kind"] = Json("channelEntryMessages");
+    j["channel"] = Json(channel);
+    j["messages"] = messages;
+    return j;
+}
+
+/// Author, time and the exact bytes too: DEL takes a position, so a message
+/// which only looks the same must be reviewed again.
+private Json entriesBasis(string channel, const ref EntryList list) {
+    auto j = entriesView(channel, list);
+    foreach (i, ref m; list.messages) {
+        j["messages"][i]["creator"] = Json(m.creator);
+        j["messages"][i]["created"] = Json(m.created);
+    }
+    j["raw"] = jsonStrings(list.raw);
+    return j;
+}
+
+private Json entriesCapabilities(const ref ChannelSnapshot s, const ref Authority a, const ref EntryList list) {
+    auto caps = Json.emptyObject;
+    const denied = list.problem == "denied";
+    auto write = denied ? Cap("denied", "service_denied") : registeredPriv(s, a, "SET");
+    putCap(caps, ServiceAction.channelEntryMessageList, denied ? write : Cap("allowed", ""));
+    putCap(caps, ServiceAction.channelEntryMessageAdd, write);
+    putCap(caps, ServiceAction.channelEntryMessageRemove, write);
+    return caps;
+}
+
+private bool entryAdded(const ref EntryList before, const ref EntryList after, string text) {
+    size_t count(const ref EntryList list) {
+        size_t n;
+        foreach (ref m; list.messages) if (m.text == text) ++n;
+        return n;
+    }
+    return count(after) == count(before) + 1;
+}
+
+/// Exactly the reviewed message left the list.
+private bool entryRemoved(const ref EntryList before, const ref EntryList after, uint number) {
+    if (after.messages.length + 1 != before.messages.length) return false;
+    size_t at;
+    foreach (ref m; before.messages) {
+        if (m.number == number) continue;
+        if (at >= after.messages.length || !m.sameAs(after.messages[at])) return false;
+        ++at;
+    }
+    return at == after.messages.length;
+}
+
+private EntryList entriesOf(AnopeGrammar g, bool delegate(string) isChannel, const ServiceFrame f) {
+    auto list = parseEntryMessages(g, isChannel, servicePlainLines(f));
+    foreach (ref l; f.lines) list.raw ~= l.text;
+    return list;
+}
+
+private void readEntries(ServicesTransaction txn, AnopeGrammar g, string channel,
+        void delegate(EntryList list, ServiceFrame f) done) {
+    txn.frame(readSpec(["ENTRYMSG " ~ channel ~ " LIST"]), (ServiceFrame f) {
+        EntryList list;
+        if (frameComplete(f))
+            list = entriesOf(g, (string n) => sameChannel(txn, n, channel), f);
+        else list.problem = "frame_incomplete";
+        done(list, f);
+    });
+}
+
+/// Authority and the complete list, or the request is answered here.
+private void withEntries(ServicesTransaction txn,
+        void delegate(AnopeGrammar g, string channel, ChannelSnapshot s, Authority a, EntryList list) next) {
+    AnopeGrammar g;
+    string channel;
+    if (!prologue(txn, g, channel)) return;
+    void read(ChannelSnapshot s, Authority a) {
+        readEntries(txn, g, channel, (EntryList list, ServiceFrame f) {
+            if (!frameComplete(f)) { completePrivate(txn, f); return; }
+            switch (list.problem) {
+                case "":
+                    next(g, channel, s, a, list);
+                    return;
+                case "denied":
+                    completeChannel(txn, ServiceStatus.rejected, "denied", Json.undefined, "",
+                        entriesCapabilities(s, a, list));
+                    return;
+                case "unsupported":
+                    txn.complete(ServiceStatus.unavailable, "module_unavailable");
+                    return;
+                default:
+                    txn.complete(ServiceStatus.unconfirmed, list.problem);
+                    return;
+            }
+        });
+    }
+    readAuthorized(txn, g, channel, 0, false, (ChannelSnapshot s, Authority a, ServiceFrame f) {
+        if (!frameComplete(f) || !s.infoRead) { readFailed(txn, s, f); return; }
+        if (!s.registered) { txn.complete(ServiceStatus.rejected, "channel_unregistered"); return; }
+        if (anopeRelease(txn.endpoint.version_) != AnopeRelease.unknown) { read(s, a); return; }
+        readServicesActionHelp(txn, txn.endpoint.service, ServiceAction.channelEntryMessageList, (HelpEvidence help) {
+            if (help.state == "allowed") read(s, a);
+            else completeCap(txn, Cap(help.state, help.reasonCode));
+        });
+    });
+}
+
+private final class ChannelEntryListOperation : ChannelOperation {
+    void run(ServicesTransaction txn) {
+        withEntries(txn, (AnopeGrammar g, string channel, ChannelSnapshot s, Authority a, EntryList list) {
+            completeChannel(txn, ServiceStatus.confirmed, "", entriesView(channel, list),
+                servicesRevision(txn, entriesBasis(channel, list)), entriesCapabilities(s, a, list));
+        });
+    }
+}
+
+private final class ChannelEntryChangeOperation : ChannelOperation {
+    private bool adding;
+
+    this(bool adding) { this.adding = adding; }
+
+    void run(ServicesTransaction txn) {
+        auto text = adding ? serviceParam(txn, "text") : "";
+        if (!canonicalSpacing(text)) { txn.complete(ServiceStatus.rejected, "noncanonical_spacing"); return; }
+        const number = adding ? 0 : serviceParam(txn, "number").to!uint;
+        withEntries(txn, (AnopeGrammar g, string channel, ChannelSnapshot s, Authority a, EntryList list) {
+            if (!requireServicesRevision(txn, servicesRevision(txn, entriesBasis(channel, list)))) return;
+            auto cap = registeredPriv(s, a, "SET");
+            if (!channelCapRequestable(cap)) { completeCap(txn, cap); return; }
+            if (!adding && !list.messages.any!(m => m.number == number)) {
+                txn.complete(ServiceStatus.stale, "entry_absent");
+                return;
+            }
+            auto body = "ENTRYMSG " ~ channel ~ (adding ? " ADD " ~ text : " DEL " ~ number.to!string);
+            if (!txn.fits(body)) { txn.complete(ServiceStatus.rejected, "line_too_long"); return; }
+            auto rules = adding
+                ? [AckRule(M_ENTRY_ADDED, AckKind.accepted, ""), AckRule(M_ENTRY_FULL, AckKind.rejected, "entry_list_full")]
+                : [AckRule(M_ENTRY_DELETED, AckKind.accepted, ""),
+                    AckRule(M_ENTRY_NOT_FOUND, AckKind.rejected, "not_found"),
+                    AckRule(M_ENTRY_EMPTY, AckKind.rejected, "not_found")];
+            channelWrite(txn, adding ? ServiceAction.channelEntryMessageAdd : ServiceAction.channelEntryMessageRemove,
+                    "", "", body, ServiceFrameKind.ordinary, (ServiceFrame w) {
+                if (!frameComplete(w)) { completePrivate(txn, w); return; }
+                auto ack = boundAck(classify(g, servicePlainLines(w), rules), (string[] c) => adding
+                    ? c.length == 1 && sameChannel(txn, c[0].strip, channel)
+                    : c.length == 2 && c[0].strip == number.to!string && sameChannel(txn, c[1].strip, channel));
+                readEntries(txn, g, channel, (EntryList after, ServiceFrame rf) {
+                    const ok = frameComplete(rf) && !after.problem.length;
+                    completeWrite(txn, ack, ok, adding ? entryAdded(list, after, text)
+                        : entryRemoved(list, after, number), after.messages.length != list.messages.length,
+                        entriesView(channel, after), servicesRevision(txn, entriesBasis(channel, after)),
+                        entriesCapabilities(s, a, after), null);
+                });
+            });
+        });
+    }
+}
+
+// ── ChanServ: SYNC / UP / DOWN / INVITE ───────────────────────────────────
+
+private enum LiveChange { sync, up, down, invite }
+
+private ServiceAction liveAction(LiveChange change) {
+    final switch (change) {
+        case LiveChange.sync: return ServiceAction.channelSync;
+        case LiveChange.up: return ServiceAction.channelUp;
+        case LiveChange.down: return ServiceAction.channelDown;
+        case LiveChange.invite: return ServiceAction.channelInvite;
+    }
+}
+
+private Cap liveCap(ServicesTransaction txn, const ref ChannelSnapshot s, const ref Authority a, LiveChange change) {
+    if (change == LiveChange.sync) return registeredPriv(s, a, "ACCESS_CHANGE");
+    if (change == LiveChange.invite) return registeredPriv(s, a, "INVITE");
+    // One's own status needs no privilege (cs_updown.cpp).
+    if (!a.identified) return Cap("denied", "not_identified");
+    if (!s.registered) return Cap("unsupported", "channel_unregistered");
+    string prefixes;
+    if (!txn.ownChannelStatus(s.channel, prefixes)) return Cap("denied", "not_in_channel");
+    if (change == LiveChange.down && !prefixes.length) return Cap("unsupported", "no_channel_status");
+    return Cap("allowed", "");
+}
+
+/// `PREFIX=(qaohv)~&@%+` → `qaohv` and `~&@%+`.
+private bool statusModes(string isupport, out string modes, out string prefixes) {
+    const close = isupport.indexOf(')');
+    if (close < 2 || isupport[0] != '(' || isupport.length != 2 * close) return false;
+    modes = isupport[1 .. close];
+    prefixes = isupport[close + 1 .. $];
+    return true;
+}
+
+/// Our own status modes which one MODE line gives (or takes); "" when the
+/// line cannot be read with certainty.
+private string ownStatusChange(const ref ServiceEffect e, bool delegate(string) isChannel,
+        bool delegate(string) isMe, string statuses, const string[] classes, bool giving) {
+    if (e.command != "MODE" || e.params.length < 3 || classes.length < 4 || !isChannel(e.params[0])) return "";
+    string found;
+    bool plus = true;
+    size_t next = 2;
+    foreach (char c; e.params[1]) {
+        if (c == '+' || c == '-') { plus = c == '+'; continue; }
+        const status = statuses.canFind(c);
+        bool takes = status || classes[0].canFind(c) || classes[1].canFind(c);
+        if (!takes) {
+            if (classes[2].canFind(c)) takes = plus;
+            else if (!classes[3].canFind(c)) return "";
+        }
+        if (!takes) continue;
+        if (next >= e.params.length) return "";
+        const subject = e.params[next++];
+        if (status && plus == giving && isMe(subject) && !found.canFind(c)) found ~= c;
+    }
+    return found;
+}
+
+/// SYNC and INVITE acknowledge; UP and DOWN only change our modes.
+private final class ChannelLiveOperation : ChannelOperation {
+    private LiveChange change;
+
+    this(LiveChange change) { this.change = change; }
+
+    void run(ServicesTransaction txn) {
+        auto nick = change == LiveChange.invite ? serviceParam(txn, "targetNick") : "";
+        if (change == LiveChange.invite && (!nick.length || txn.sameNick(nick, txn.ownNick()))) {
+            import ircfiber.irc.services_join_assist : runJoinAssistInvite;
+
+            runJoinAssistInvite(txn);
+            return;
+        }
+        AnopeGrammar g;
+        string channel;
+        if (!prologue(txn, g, channel)) return;
+        readAuthorized(txn, g, channel, 0, false, (ChannelSnapshot s, Authority a, ServiceFrame f) {
+            if (!frameComplete(f) || !s.infoRead) { readFailed(txn, s, f); return; }
+            auto view = channelInfoView(s);
+            if (!requireServicesRevision(txn, servicesRevision(txn, view))) return;
+            auto cap = liveCap(txn, s, a, change);
+            if (!channelCapRequestable(cap)) { completeCap(txn, cap); return; }
+            final switch (change) {
+                case LiveChange.sync:
+                    acknowledged(txn, g, s, a, view, "SYNC " ~ channel, M_SYNCED,
+                        (string[] c) => c.length == 1 && sameChannel(txn, c[0].strip, channel));
+                    break;
+                case LiveChange.invite:
+                    txn.whois(nick, (ServicesWhois who) {
+                        if (!who.complete) { txn.complete(ServiceStatus.unavailable, "target_unverified"); return; }
+                        if (!who.present || !txn.sameNick(who.nick, nick)) {
+                            txn.complete(ServiceStatus.rejected, "target_not_online");
+                            return;
+                        }
+                        acknowledged(txn, g, s, a, view, "INVITE " ~ channel ~ " " ~ nick, M_INVITED,
+                            (string[] c) => c.length == 2 && txn.sameNick(c[0].strip, nick)
+                                && sameChannel(txn, c[1].strip, channel));
+                    });
+                    break;
+                case LiveChange.up:
+                case LiveChange.down:
+                    step(txn, g, s, a, view);
+                    break;
+            }
+        });
+    }
+
+    private static AckRule[] refusals() {
+        return [
+            AckRule(M_CHAN_NOT_IN_USE, AckKind.rejected, "channel_not_in_use"),
+            AckRule(M_NICK_NOT_IN_USE, AckKind.rejected, "target_not_online"),
+            AckRule(M_ALREADY_IN, AckKind.rejected, "already_in_channel"),
+            AckRule(M_NOT_ON_CHAN, AckKind.rejected, "not_in_channel"),
+            AckRule(M_MUST_BE_IN, AckKind.rejected, "not_in_channel"),
+        ];
+    }
+
+    private void acknowledged(ServicesTransaction txn, AnopeGrammar g, ChannelSnapshot s, Authority a, Json view,
+            string body, string accepted, bool delegate(string[]) names) {
+        if (!txn.fits(body)) { txn.complete(ServiceStatus.rejected, "line_too_long"); return; }
+        channelWrite(txn, liveAction(change), "", "", body, ServiceFrameKind.ordinary, (ServiceFrame w) {
+            if (!frameComplete(w)) { completePrivate(txn, w); return; }
+            auto ack = boundAck(classify(g, servicePlainLines(w),
+                AckRule(accepted, AckKind.accepted, "") ~ refusals()), names);
+            completeLive(txn, ack, view, infoCapabilities(txn, s, a));
+        });
+    }
+
+    private void step(ServicesTransaction txn, AnopeGrammar g, ChannelSnapshot s, Authority a, Json view) {
+        const up = change == LiveChange.up;
+        string statuses, symbols, prefixes;
+        if (!statusModes(txn.isupport("PREFIX"), statuses, symbols)) {
+            txn.complete(ServiceStatus.unavailable, "status_modes_unknown");
+            return;
+        }
+        auto classes = txn.isupport("CHANMODES").split(',');
+        txn.ownChannelStatus(s.channel, prefixes);
+        string held;
+        foreach (i, char symbol; symbols) if (prefixes.canFind(symbol)) held ~= statuses[i];
+
+        // Every wanted change from one sender, "" until then.
+        string changedBy(const ref ServiceFrame fr) {
+            string sender, seen;
+            foreach (ref e; fr.effects) {
+                const got = ownStatusChange(e, (string n) => sameChannel(txn, n, s.channel),
+                    (string n) => txn.sameNick(n, txn.ownNick()), statuses, classes, up);
+                if (!got.length || (sender.length && e.prefix != sender)) continue;
+                sender = e.prefix;
+                seen ~= got;
+            }
+            return sender.length && (up || held.all!(c => seen.canFind(c))) ? sender : "";
+        }
+        ServiceFrameTerminal terminal = (const ref ServiceFrame fr) {
+            return changedBy(fr).length > 0 || classify(g, servicePlainLines(fr), refusals()).state == "rejected";
+        };
+        channelWrite(txn, liveAction(change), "", "", (up ? "UP " : "DOWN ") ~ s.channel, ServiceFrameKind.observe,
+                (ServiceFrame w) {
+            if (!frameComplete(w)) {
+                if (w.outcome == ServiceFrameOutcome.deadline && txn.dispatched)
+                    txn.complete(ServiceStatus.unconfirmed, "no_effect_observed");
+                else completePrivate(txn, w);
+                return;
+            }
+            auto ack = classify(g, servicePlainLines(w), refusals());
+            if (ack.state == "rejected") { completeLive(txn, ack, view, infoCapabilities(txn, s, a)); return; }
+            const sender = changedBy(w);
+            void finish(bool services) {
+                if (services) {
+                    ack.state = "accepted";
+                    completeLive(txn, ack, view, infoCapabilities(txn, s, a));
+                } else completeChannel(txn, ServiceStatus.unconfirmed, "effect_unattributed", view,
+                    servicesRevision(txn, view), infoCapabilities(txn, s, a));
+            }
+            if (isServicePrefix(txn, sender, txn.endpoint)) { finish(true); return; }
+            // Channel::WhoSends(): the assigned bot, a client of the same server.
+            const bang = sender.indexOf('!');
+            if (bang <= 0) { finish(false); return; }
+            txn.whois(sender[0 .. bang], (ServicesWhois who) {
+                finish(who.complete && who.present && icmp(who.server, txn.endpoint.server) == 0
+                    && samePrefix(txn, sender, who.nick ~ "!" ~ who.ident ~ "@" ~ who.host));
+            });
+        }, terminal);
+    }
+}
+
+// ── ChanServ: CLONE one section ───────────────────────────────────────────
+
+/// The native word for a section, "" for anything else. CLONE without one
+/// (or with ALL) replaces the whole target channel and is never sent.
+private string cloneWord(string section) {
+    switch (section) {
+        case "access": return "ACCESS";
+        case "akick": return "AKICK";
+        case "levels": return "LEVELS";
+        default: return "";
+    }
+}
+
+private bool sectionRead(const ref ChannelSnapshot s, string section) {
+    return section == "access" ? s.accessComplete() : section == "akick" ? s.akicksRead : s.levelsRead;
+}
+
+private Json sectionBasis(const ref ChannelSnapshot s, string section) {
+    if (section == "access") return accessBasis(s);
+    if (section == "akick") return akickView(s);
+    auto levels = Json.emptyObject;
+    foreach (name, level; s.levels) levels[name] = Json(level);
+    return levels;
+}
+
+private Json cloneView(const ref ChannelSnapshot source, const ref ChannelSnapshot target, string section) {
+    auto j = Json.emptyObject;
+    j["kind"] = Json("channelClonePreview");
+    j["channel"] = Json(source.channel);
+    j["targetChannel"] = Json(target.channel);
+    j["section"] = Json(section);
+    return j;
+}
+
+/// Both channels as they are now and the one section: a change on either
+/// side, or another choice, needs a new review.
+private Json cloneBasis(const ref ChannelSnapshot source, const ref ChannelSnapshot target, string section) {
+    auto j = cloneView(source, target, section);
+    j["sourceFounder"] = Json(source.founder);
+    j["targetFounder"] = Json(target.founder);
+    j["source"] = sectionBasis(source, section);
+    j["target"] = sectionBasis(target, section);
+    return j;
+}
+
+private Cap cloneCap(const ref ChannelSnapshot source, const ref Authority sa, const ref ChannelSnapshot target,
+        const ref Authority ta, string section) {
+    if (!sa.identified || !ta.identified) return Cap("denied", "not_identified");
+    if (!source.registered || !target.registered) return Cap("unsupported", "channel_unregistered");
+    if ((!sa.founder && !source.founder.length) || (!ta.founder && !target.founder.length))
+        return Cap("unknown", "founder_unverified");
+    if (!sa.founder || !ta.founder) return Cap("denied", "founder_required");
+    if (!sectionRead(source, section) || !sectionRead(target, section)) return Cap("unknown", "section_unreadable");
+    return Cap("allowed", "");
+}
+
+/// cs_clone.cpp CopyAccess: the target keeps its entries and gains those
+/// whose mask it does not have.
+private AccessRow[] clonedAccess(const ref ChannelSnapshot source, const ref ChannelSnapshot target) {
+    AccessRow[] rows = target.entries.dup;
+    foreach (e; source.entries) if (!rows.any!(r => r.mask == e.mask)) rows ~= e;
+    return rows;
+}
+
+/// `after` is what copying `source` over `target` must leave.
+private bool cloneHolds(const ref ChannelSnapshot source, const ref ChannelSnapshot target,
+        const ref ChannelSnapshot after, string section) {
+    if (section == "access") {
+        auto rows = clonedAccess(source, target);
+        return rows.length == after.entries.length && rows.all!(r => after.entries.any!(e => e.mask == r.mask
+            && e.provider == r.provider && e.value == r.value));
+    }
+    if (section == "akick") {
+        if (source.akicks.length != after.akicks.length) return false;
+        foreach (i, ref r; source.akicks)
+            if (after.akicks[i].mask != r.mask || after.akicks[i].reason != r.reason) return false;
+        return true;
+    }
+    foreach (name, level; source.levels) if (after.levels.get(name, "") != level) return false;
+    return true;
+}
+
+private Ack cloneAck(AnopeGrammar g, bool delegate(string) isSource, bool delegate(string) isTarget,
+        const string[] lines, string section, size_t entries) {
+    const access = section == "access";
+    const id = access ? M_CLONED_ACCESS : section == "akick" ? M_CLONED_AKICK : M_CLONED_LEVELS;
+    auto ack = boundAck(classify(g, lines, [AckRule(id, AckKind.accepted, ""),
+        AckRule(M_TRY_LATER, AckKind.rejected, "temporarily_unavailable")]),
+        (string[] c) => c.length == (access ? 3 : 2) && isSource(c[$ - 2].strip) && isTarget(c[$ - 1].strip));
+    // The target's access list filled up on the way.
+    if (access && ack.state == "accepted" && ack.accepted[0][0].strip != entries.to!string) ack.state = "partial";
+    return ack;
+}
+
+private void readClonePair(ServicesTransaction txn, AnopeGrammar g, string source, string target, string section,
+        void delegate(ChannelSnapshot s, Authority sa, ChannelSnapshot t, Authority ta, ServiceFrame f) done) {
+    const extra = section == "akick" ? Part.akick : 0;
+    readAuthorized(txn, g, source, extra, false, (ChannelSnapshot s, Authority sa, ServiceFrame f) {
+        if (!frameComplete(f) || !s.infoRead) {
+            done(s, sa, ChannelSnapshot.init, Authority.init, f);
+            return;
+        }
+        readAuthorized(txn, g, target, extra, false, (ChannelSnapshot t, Authority ta, ServiceFrame tf) {
+            done(s, sa, t, ta, tf);
+        });
+    });
+}
+
+private Json cloneCapabilities(Cap cap) {
+    auto caps = Json.emptyObject;
+    putCap(caps, ServiceAction.channelClonePreview, Cap("allowed", ""));
+    putCap(caps, ServiceAction.channelClone, cap);
+    return caps;
+}
+
+private final class ChannelCloneOperation : ChannelOperation {
+    private bool preview;
+
+    this(bool preview) { this.preview = preview; }
+
+    void run(ServicesTransaction txn) {
+        AnopeGrammar g;
+        string source;
+        if (!prologue(txn, g, source)) return;
+        auto target = serviceParam(txn, "targetChannel");
+        auto section = serviceParam(txn, "section");
+        const word = cloneWord(section);
+        if (!word.length) { txn.complete(ServiceStatus.rejected, "invalid_section"); return; }
+        if (!target.length || sameChannel(txn, source, target)) {
+            txn.complete(ServiceStatus.rejected, "same_channel");
+            return;
+        }
+        auto body = "CLONE " ~ source ~ " " ~ target ~ " " ~ word;
+        if (!channelFits(txn, target) || !txn.fits(body)) {
+            txn.complete(ServiceStatus.rejected, "line_too_long");
+            return;
+        }
+        void write(ChannelSnapshot s, ChannelSnapshot t) {
+            channelWrite(txn, ServiceAction.channelClone, "", "", body, ServiceFrameKind.ordinary, (ServiceFrame w) {
+                if (!frameComplete(w)) { completePrivate(txn, w); return; }
+                auto ack = cloneAck(g, (string n) => sameChannel(txn, n, source),
+                    (string n) => sameChannel(txn, n, target), servicePlainLines(w), section,
+                    clonedAccess(s, t).length - t.entries.length);
+                readClonePair(txn, g, source, target, section, (ChannelSnapshot rs, Authority rsa, ChannelSnapshot rt,
+                        Authority rta, ServiceFrame rf) {
+                    const ok = frameComplete(rf) && rs.infoRead && rt.infoRead && sectionRead(rs, section)
+                        && sectionRead(rt, section);
+                    completeWrite(txn, ack, ok, ok && cloneHolds(s, t, rt, section),
+                        ok && sectionBasis(rt, section) != sectionBasis(t, section), cloneView(s, t, section),
+                        servicesRevision(txn, cloneBasis(rs, rt, section)),
+                        cloneCapabilities(cloneCap(rs, rsa, rt, rta, section)), null);
+                });
+            });
+        }
+        void read() {
+            readClonePair(txn, g, source, target, section, (ChannelSnapshot s, Authority sa, ChannelSnapshot t,
+                    Authority ta, ServiceFrame f) {
+                if (!frameComplete(f) || !s.infoRead || !t.infoRead) {
+                    readFailed(txn, s.infoRead ? t : s, f);
+                    return;
+                }
+                auto cap = cloneCap(s, sa, t, ta, section);
+                if (!channelCapRequestable(cap)) {
+                    completeChannel(txn, cap.state == "denied" ? ServiceStatus.rejected : ServiceStatus.unavailable,
+                        cap.reason, Json.undefined, "", cloneCapabilities(cap));
+                    return;
+                }
+                auto view = cloneView(s, t, section);
+                auto revision = servicesRevision(txn, cloneBasis(s, t, section));
+                if (preview) {
+                    completeChannel(txn, ServiceStatus.confirmed, "", view, revision, cloneCapabilities(cap));
+                    return;
+                }
+                if (!requireChannelRevision(txn, revision, view, cloneCapabilities(cap))) return;
+                if (cloneHolds(s, t, t, section)) { txn.complete(ServiceStatus.rejected, "unchanged"); return; }
+                write(s, t);
+            });
+        }
+        // Proves the syntax first (kept for this request), so on a candidate
+        // release nothing comes between comparing both channels and the write.
+        if (preview || anopeRelease(txn.endpoint.version_) != AnopeRelease.unknown) { read(); return; }
+        readServicesActionHelp(txn, txn.endpoint.service, ServiceAction.channelClone, (HelpEvidence help) {
+            if (help.state == "allowed") read();
+            else completeCap(txn, Cap(help.state, help.reasonCode));
+        });
+    }
+}
+
+// ── ChanServ: SEEN ────────────────────────────────────────────────────────
+
+private struct SeenState {
+    /// "" = answered.
+    string problem;
+    bool seen;
+    string lastSeen;
+}
+
+/// The reply names a host and maybe a channel, another nick or a quoted
+/// message. None of that leaves this function.
+private SeenState parseSeen(AnopeGrammar g, const string[] lines, string nick) {
+    import ircfiber.irc.services_identity : absoluteTimeShape;
+
+    SeenState r;
+    const fail = segmentFailure(g, lines);
+    if (fail.length) { r.problem = fail; return r; }
+    // Managed SEEN has only Nick and, for connect/quit, Last seen.
+    if (lines.length == 1 || lines.length == 2) {
+        bool named, dated;
+        if (g.infoValueIn("Nick", lines, named) == nick && named) {
+            const time = g.infoValueIn("Last seen", lines, dated);
+            if (lines.length == 1 || dated) {
+                r.seen = true;
+                if (dated && absoluteTimeShape(time)) r.lastSeen = time;
+                return r;
+            }
+        }
+    }
+    // A pinned external provider can still use Anope's native long reply.
+    const text = lines.join(" ");
+    string[] caps;
+    size_t which;
+    if (g.matchesAny(M_NOT_SEEN, text, caps, which) && caps.length == 1 && caps[0] == nick) return r;
+    if (lineIs(g, M_SEEN_SERVICE, text)) { r.problem = "service_client"; return r; }
+    if (lineIs(g, M_SEEN_SELF, text)) { r.problem = "self_target"; return r; }
+    if (lineIs(g, g.v21 ? M_SEEN_LONG_21 : M_SEEN_LONG_20, text)) { r.problem = "invalid_nick"; return r; }
+    size_t forms;
+    string form;
+    if (text.startsWith(nick ~ " ("))
+        foreach (id; M_SEEN) if (g.has(id, text)) { ++forms; form = id; }
+    if (!forms) { r.problem = "unrecognised_reply"; return r; }
+    r.seen = true;
+    // A quit message can imitate the other form: take a time only from one
+    // certain reading.
+    if (forms == 1 && (form == M_SEEN_CONNECT || form == M_SEEN_QUIT) && g.matches(form, text, caps)
+            && caps.length == 5 && caps[0] == nick && !caps[1].canFind(' ')) {
+        const time = form == M_SEEN_CONNECT ? caps[3] : caps[4];
+        if (absoluteTimeShape(time)) r.lastSeen = time;
+    }
+    return r;
+}
+
+private final class ChannelSeenOperation : ChannelOperation {
+    void run(ServicesTransaction txn) {
+        AnopeGrammar g;
+        string channel;
+        if (!prologue(txn, g, channel)) return;
+        auto nick = serviceParam(txn, "targetNick");
+        string prefixes;
+        if (!txn.ownChannelStatus(channel, prefixes)) {
+            txn.complete(ServiceStatus.rejected, "not_in_channel");
+            return;
+        }
+        // Not a default ChanServ command, so its HELP decides on every release.
+        readServicesActionHelp(txn, txn.endpoint.service, ServiceAction.channelSeen, (HelpEvidence help) {
+            if (help.state != "allowed") { completeCap(txn, Cap(help.state, help.reasonCode)); return; }
+            txn.frame(readSpec(["SEEN " ~ nick]), (ServiceFrame f) {
+                if (!frameComplete(f)) { completePrivate(txn, f); return; }
+                auto r = parseSeen(g, servicePlainLines(f), nick);
+                switch (r.problem) {
+                    case "":
+                        break;
+                    case "denied":
+                    case "not_identified":
+                    case "service_client":
+                    case "self_target":
+                    case "invalid_nick":
+                        txn.complete(ServiceStatus.rejected, r.problem);
+                        return;
+                    case "unsupported":
+                        txn.complete(ServiceStatus.unavailable, "module_unavailable");
+                        return;
+                    default:
+                        txn.complete(ServiceStatus.unconfirmed, r.problem);
+                        return;
+                }
+                auto view = Json.emptyObject;
+                view["kind"] = Json("channelSeen");
+                view["channel"] = Json(channel);
+                view["targetNick"] = Json(nick);
+                view["seen"] = Json(r.seen);
+                if (r.lastSeen.length) view["lastSeen"] = Json(r.lastSeen);
+                auto caps = Json.emptyObject;
+                putCap(caps, ServiceAction.channelSeen, Cap("allowed", ""));
+                txn.complete(ServiceStatus.confirmed, "", view, servicesRevision(txn, view), caps);
+            });
+        });
+    }
+}
+
+// ── BotServ: SAY / ACT ────────────────────────────────────────────────────
+
+private Cap sayCap(ServicesTransaction txn, const ref ChannelSnapshot s, const ref Authority a, const ref BotState b) {
+    auto cap = botPriv(s, a, b, "SAY");
+    if (!channelCapRequestable(cap)) return cap;
+    // Services speak through the main bot only; a hosted one is not theirs.
+    if (!b.assigned.length || b.presence.length) return Cap("unsupported", "no_bot_assigned");
+    // The bot's line is the only proof, and only members see it.
+    string prefixes;
+    if (!txn.ownChannelStatus(s.channel, prefixes)) return Cap("denied", "not_in_channel");
+    return cap;
+}
+
+private Json botMenuCapabilities(ServicesTransaction txn, const ref ChannelSnapshot s, const ref Authority a,
+        const ref BotState b) {
+    auto caps = botCapabilities(s, a, b);
+    auto say = sayCap(txn, s, a, b);
+    putCap(caps, ServiceAction.botSay, say);
+    putCap(caps, ServiceAction.botAct, say);
+    return caps;
+}
+
+/// The whole line: this bot, this channel, this text.
+private bool botSpoke(const ref ServiceEffect e, bool delegate(string, string) sameNick, string channel,
+        string line, string botPrefix) {
+    return e.command == "PRIVMSG" && e.params.length == 2 && sameNick(e.params[0], channel)
+        && e.params[1] == line && samePrefix(sameNick, e.prefix, botPrefix);
+}
+
+private final class BotSpeakOperation : ChannelOperation {
+    private bool action;
+
+    this(bool action) { this.action = action; }
+
+    void run(ServicesTransaction txn) {
+        AnopeGrammar g;
+        string channel;
+        if (!prologue(txn, g, channel)) return;
+        auto text = serviceParam(txn, "text");
+        if (!canonicalSpacing(text)) { txn.complete(ServiceStatus.rejected, "noncanonical_spacing"); return; }
+        auto body = (action ? "ACT " : "SAY ") ~ channel ~ " " ~ text;
+        if (!txn.fits(body)) { txn.complete(ServiceStatus.rejected, "line_too_long"); return; }
+        const line = action ? "\x01ACTION " ~ text ~ "\x01" : text;
+        readAuthorized(txn, g, channel, 0, true, (ChannelSnapshot s, Authority a, ServiceFrame cf) {
+            if (!frameComplete(cf) || !s.infoRead) { readFailed(txn, s, cf); return; }
+            readBot(txn, g, channel, false, (BotState b, BotEntry[] bots, bool listOk, ServiceFrame f) {
+                if (!frameComplete(f)) { completePrivate(txn, f); return; }
+                if (b.denied) { txn.complete(ServiceStatus.unavailable, "bot_state_unreadable"); return; }
+                if (!b.read) {
+                    txn.complete(ServiceStatus.unconfirmed, b.problem.length ? b.problem : "unrecognised_reply");
+                    return;
+                }
+                auto view = botView(channel, b);
+                if (!requireServicesRevision(txn, servicesRevision(txn, view))) return;
+                auto cap = sayCap(txn, s, a, b);
+                if (!channelCapRequestable(cap)) { completeCap(txn, cap); return; }
+                verifyAssignedBot(txn, b.assigned, (string botPrefix) {
+                    auto rules = [AckRule(M_BOT_NOT_ASSIGNED, AckKind.rejected, "no_bot_assigned"),
+                        AckRule(M_BOT_NOT_ON_CHAN, AckKind.rejected, "bot_not_in_channel")];
+                    bool spoke(const ref ServiceEffect e) {
+                        return botSpoke(e, &txn.sameNick, channel, line, botPrefix);
+                    }
+                    bool heard(const ref ServiceFrame fr) {
+                        foreach (ref e; fr.effects) if (spoke(e)) return true;
+                        return false;
+                    }
+                    ServiceFrameTerminal terminal = (const ref ServiceFrame fr) {
+                        return heard(fr) || classify(g, servicePlainLines(fr), rules.dup).state == "rejected";
+                    };
+                    channelWrite(txn, action ? ServiceAction.botAct : ServiceAction.botSay, "", "", body,
+                            ServiceFrameKind.observe, (ServiceFrame w) {
+                        if (!frameComplete(w)) {
+                            if (w.outcome == ServiceFrameOutcome.deadline && txn.dispatched)
+                                txn.complete(ServiceStatus.unconfirmed, "no_effect_observed");
+                            else completePrivate(txn, w);
+                            return;
+                        }
+                        auto ack = classify(g, servicePlainLines(w), rules.dup);
+                        if (ack.state != "rejected" && heard(w)) ack.state = "accepted";
+                        completeLive(txn, ack, view, botMenuCapabilities(txn, s, a, b));
+                    }, terminal, &spoke);
                 });
             });
         });
@@ -4148,6 +5350,18 @@ void registerChannelServicesOperations() {
     registerServicesOperation(ServiceAction.relayPause, new RelayChangeOperation(RelayChange.pause));
     registerServicesOperation(ServiceAction.relayResume, new RelayChangeOperation(RelayChange.resume));
     registerServicesOperation(ServiceAction.relayDisconnect, new RelayChangeOperation(RelayChange.disconnect));
+    registerServicesOperation(ServiceAction.channelOptionList, new ChannelSettingsListOperation);
+    registerServicesOperation(ServiceAction.channelOptionSet, new ChannelSettingSetOperation);
+    registerServicesOperation(ServiceAction.channelEntryMessageList, new ChannelEntryListOperation);
+    registerServicesOperation(ServiceAction.channelEntryMessageAdd, new ChannelEntryChangeOperation(true));
+    registerServicesOperation(ServiceAction.channelEntryMessageRemove, new ChannelEntryChangeOperation(false));
+    foreach (change; [LiveChange.sync, LiveChange.up, LiveChange.down, LiveChange.invite])
+        registerServicesOperation(liveAction(change), new ChannelLiveOperation(change));
+    registerServicesOperation(ServiceAction.channelClonePreview, new ChannelCloneOperation(true));
+    registerServicesOperation(ServiceAction.channelClone, new ChannelCloneOperation(false));
+    registerServicesOperation(ServiceAction.channelSeen, new ChannelSeenOperation);
+    registerServicesOperation(ServiceAction.botSay, new BotSpeakOperation(false));
+    registerServicesOperation(ServiceAction.botAct, new BotSpeakOperation(true));
 }
 
 // ── Source-backed parser/transition checks ────────────────────────────────
@@ -4170,6 +5384,243 @@ private AccessRow entryAt(const ref ChannelSnapshot s, size_t i) {
     missing.provider = "<missing>";
     missing.value = "<missing>";
     return missing;
+}
+
+/// Channel menu: unknown options, stale copies, foreign events, refusals.
+private void menuServicesChecks(void delegate(string name, bool cond) ok, AnopeGrammar g21, AnopeGrammar g20) {
+    import std.array : replaceFirst;
+
+    static bool same(string a, string b) { return icmp(a, b) == 0; }
+    bool isC(string n) { return same(n, "#c"); }
+    bool isD(string n) { return same(n, "#d"); }
+    ServiceFrame frame(string[] lines...) {
+        ServiceFrame f;
+        f.outcome = ServiceFrameOutcome.completed;
+        f.startFenced = f.endFenced = true;
+        foreach (t; lines) {
+            ServiceReplyLine l;
+            l.command = "NOTICE";
+            l.text = t;
+            l.plain = stripIrcFormatting(t);
+            f.lines ~= l;
+        }
+        return f;
+    }
+    const string[] offered = ["restricted", "secureOps", "peace", "persist", "privateChannel", "signKick"];
+
+    // Options.
+    {
+        ChannelSnapshot info(string[] rows...) {
+            ChannelSnapshot s;
+            s.channel = "#c";
+            parseInfo(g21, null, "Information about channel #c:" ~ rows.dup, s);
+            return s;
+        }
+        auto full = info("Founder:    alice", "Ban type:   2", "Options:    Peace, Signed kicks, Topic retention");
+        auto view = settingsView(full, offered)["options"];
+        ok("options: set and absent options are read from a full INFO", full.settingsShown
+            && view["peace"].get!string == "on" && view["secureOps"].get!string == "off");
+        ok("options: SIGNKICK that may be ON or LEVEL stays unknown", view["signKick"].type == Json.Type.undefined);
+        ok("options: an option without a proven SET command is never off",
+            settingsView(full, ["peace"])["options"].length == 1);
+        auto limited = info("Founder:    alice");
+        ok("options: INFO without its private rows leaves every option unknown",
+            !limited.settingsShown && settingsView(limited, offered)["options"].length == 0);
+        auto odd = info("Founder:    alice", "Ban type:   2", "Options:    Peace, Something new");
+        ok("options: an entry nobody knows keeps the others from reading as off",
+            settingsView(odd, offered)["options"].length == 1);
+        auto none = info("Founder:    alice", "Ban type:   2");
+        ok("options: a full INFO without an Options row means all off",
+            settingsView(none, offered)["options"].length == offered.length);
+        ok("options: hidden and all-off channels need different reviews", settingsBasis(none) != settingsBasis(limited));
+
+        Ack ack(AnopeGrammar g, string name, string value, string[] lines...) {
+            return settingAck(g, &isC, frame(lines), name, value);
+        }
+        enum level = "Signed kick option for #c is now \x02on\x02, but depends of the level of the user that is using the";
+        ok("options: SIGNKICK LEVEL is not acknowledged as ON, nor the reverse",
+            ack(g21, "signKick", "level", level, "command.").state == "accepted"
+            && ack(g21, "signKick", "on", level, "command.").state == "unknown"
+            && ack(g21, "signKick", "level", "Signed kick option for #c is now \x02on\x02.").state == "unknown");
+        ok("options: 2.0 prints SIGNKICK LEVEL on two lines", ack(g20, "signKick", "level",
+            "Signed kick option for #c is now \x02on\x02, but depends of the",
+            "level of the user that is using the command.").state == "accepted");
+        ok("options: another channel's acknowledgement and a denial are not success",
+            ack(g21, "peace", "on", "Peace option for #d is now \x02on\x02.").state == "unknown"
+            && ack(g21, "peace", "on", "Access denied.").state == "rejected");
+    }
+
+    // Entry messages.
+    {
+        EntryList parse(AnopeGrammar g, string[] lines...) { return parseEntryMessages(g, &isC, lines); }
+        enum head = "Entry message list for #c:";
+        enum columns = "Number  Creator  Created                   Message";
+        enum first = "1       alice    Fri Dec  4 10:00:00 2026  Welcome to the";
+        enum second = "2       bob      Fri Dec 25 10:00:00 2026  Be kind";
+        enum end = "End of entry message list.";
+        auto list = parse(g21, head, columns, first, "channel", second, end);
+        ok("entries: dates with double spaces and wrapped texts are read", !list.problem.length
+            && list.messages.length == 2 && list.messages[0].text == "Welcome to the channel"
+            && list.messages[0].creator == "alice" && list.messages[1].text == "Be kind");
+        auto flexible = parse(g21, head, "1: Welcome -- created by alice at Fri Dec 25 10:00:00 2026",
+            "2: Be kind -- created by bob at Fri Dec 25 10:01:00 2026", end);
+        ok("entries: flexible layout", !flexible.problem.length && flexible.messages.length == 2
+            && flexible.messages[1].text == "Be kind");
+        ok("entries: empty list, denial and a cut-off list are told apart",
+            !parse(g21, "Entry message list for #c is empty.").problem.length
+            && parse(g21, "Access denied.").problem == "denied"
+            && parse(g21, head, columns, first).problem == "entries_unterminated"
+            && parse(g21, "Entry message list for #d is empty.").problem == "unrecognised_reply");
+        ok("entries: a gap in the numbers is not a complete list",
+            parse(g21, head, columns, second, end).problem == "entries_unparsed");
+        ok("entries: 2.0 never wraps, so a stray line is refused",
+            parse(g20, head, columns, first, "channel", end).problem == "entries_unparsed");
+
+        EntryList other = list, without = list, wrong = list;
+        other.messages = list.messages.dup;
+        other.messages[1].creator = "mallory";
+        ok("entries: the same text by someone else needs a new review",
+            entriesView("#c", other) == entriesView("#c", list) && entriesBasis("#c", other) != entriesBasis("#c", list));
+        auto plain = entriesOf(g21, &isC, frame(head, columns, second.replaceFirst("2", "1"), end));
+        auto bold = entriesOf(g21, &isC, frame(head, columns,
+            second.replaceFirst("2", "1").replaceFirst("kind", "\x02kind\x02"), end));
+        const pin = ServicesEndpoint(ServiceId.chanServ, "ChanServ", "services", "services.test", "services.test");
+        const actor = ServicesActor(ServicesActorState.account, "alice");
+        ok("entries: lists which look the same but differ in formatting have different revisions",
+            !plain.problem.length && !bold.problem.length && entriesView("#c", plain) == entriesView("#c", bold)
+            && servicesRevisionFor(pin, actor, "epoch", entriesBasis("#c", plain))
+                != servicesRevisionFor(pin, actor, "epoch", entriesBasis("#c", bold)));
+        without.messages = list.messages[0 .. 1].dup;
+        wrong.messages = list.messages[1 .. 2].dup;
+        ok("entries: removal is confirmed only for the reviewed message", entryRemoved(list, without, 2)
+            && !entryRemoved(list, wrong, 2) && !entryRemoved(list, list, 2));
+        ok("entries: adding is confirmed only when the text appears once more",
+            entryAdded(without, list, "Be kind") && !entryAdded(list, list, "Be kind"));
+    }
+
+    // CLONE.
+    {
+        ChannelSnapshot channel(string name, AccessRow[] entries...) {
+            ChannelSnapshot s;
+            s.channel = name;
+            s.founder = "alice";
+            s.infoRead = s.registered = s.accessRead = s.tiersRead = true;
+            s.entries = entries.dup;
+            return s;
+        }
+        auto source = channel("#c", AccessRow(1, "bob", "AOP", "xop"), AccessRow(2, "carol", "SOP", "xop"));
+        auto target = channel("#d", AccessRow(1, "bob", "VOP", "xop"));
+        auto edited = channel("#d", AccessRow(1, "bob", "HOP", "xop"));
+        const reviewed = cloneBasis(source, target, "access");
+        ok("clone: a changed target or source, or another section, needs a new review",
+            cloneBasis(source, edited, "access") != reviewed && cloneBasis(edited, target, "access") != reviewed
+            && cloneBasis(source, target, "levels") != reviewed);
+        auto after = channel("#d", AccessRow(1, "bob", "VOP", "xop"), AccessRow(2, "carol", "SOP", "xop"));
+        auto replaced = channel("#d", AccessRow(1, "bob", "AOP", "xop"), AccessRow(2, "carol", "SOP", "xop"));
+        ok("clone: access keeps the target's own entries", cloneHolds(source, target, after, "access")
+            && !cloneHolds(source, target, replaced, "access") && !cloneHolds(source, target, target, "access"));
+
+        Authority founder, guest;
+        founder.identified = founder.founder = guest.identified = true;
+        ok("clone: both channels must be the actor's own",
+            cloneCap(source, founder, target, founder, "access").state == "allowed"
+            && cloneCap(source, founder, target, guest, "access") == Cap("denied", "founder_required")
+            && cloneCap(source, guest, target, founder, "access") == Cap("denied", "founder_required"));
+        auto partial = target;
+        partial.accessRead = false;
+        ok("clone: an incomplete list is not copied over",
+            cloneCap(source, founder, partial, founder, "access") == Cap("unknown", "section_unreadable"));
+        ok("clone: only one named section has a native word", cloneWord("access") == "ACCESS"
+            && cloneWord("akick") == "AKICK" && cloneWord("levels") == "LEVELS"
+            && !cloneWord("all").length && !cloneWord("").length);
+
+        Ack ack(string line, size_t entries = 1) {
+            return cloneAck(g21, &isC, &isD, [line], "access", entries);
+        }
+        ok("clone: the acknowledgement must name both channels and every entry",
+            ack("1 access entries from #c have been cloned to #d.").state == "accepted"
+            && ack("1 access entries from #d have been cloned to #c.").state == "unknown"
+            && ack("1 access entries from #c have been cloned to #d.", 2).state == "partial"
+            && ack("All settings from #c have been cloned to #d.").state == "unknown"
+            && ack("Access denied.").state == "rejected");
+    }
+
+    // UP / DOWN / INVITE.
+    {
+        static immutable string[] classes = ["beI", "k", "lH", "imnst"];
+        string change(bool giving, string[] params...) {
+            ServiceEffect e;
+            e.command = "MODE";
+            e.params = params.dup;
+            return ownStatusChange(e, &isC, (string n) => same(n, "me"), "qaohv", classes, giving);
+        }
+        ok("status: only our own status on this channel counts", change(true, "#c", "+o", "me") == "o"
+            && change(true, "#c", "+o", "other") == "" && change(true, "#d", "+o", "me") == ""
+            && change(false, "#c", "+o", "me") == "");
+        ok("status: parameters of other modes are skipped",
+            change(true, "#c", "+lb-l+v", "10", "me!*@*", "me") == "v" && change(false, "#c", "-ov", "other", "me") == "v");
+        ok("status: an unknown mode makes the line unreadable", change(true, "#c", "+Zo", "x", "me") == "");
+        string modes, symbols;
+        ok("status: PREFIX is read as a pair", statusModes("(ohv)@%+", modes, symbols) && modes == "ohv"
+            && symbols == "@%+" && !statusModes("(ohv)@", modes, symbols) && !statusModes("", modes, symbols));
+
+        Ack invite(string line) {
+            return boundAck(classify(g21, [line], AckRule(M_INVITED, AckKind.accepted, "") ~ ChannelLiveOperation.refusals()),
+                (string[] c) => c.length == 2 && same(c[0], "bob") && isC(c[1]));
+        }
+        ok("invite: only the service's own confirmation for this person and channel counts",
+            invite("\x02bob\x02 has been invited to \x02#c\x02.").state == "accepted"
+            && invite("\x02eve\x02 has been invited to \x02#c\x02.").state == "unknown"
+            && invite("\x02bob\x02 has been invited to \x02#d\x02.").state == "unknown"
+            && invite("Something else happened.").state == "unknown" && invite("Access denied.").state == "rejected"
+            && invite("\x02bob\x02 is already in \x02#c\x02!").reason == "already_in_channel");
+    }
+
+    // SEEN.
+    {
+        auto visit = parseSeen(g21, ["Nick: bob"], "bob");
+        auto lastSeen = parseSeen(g21, ["Nick: bob", "Last seen: Fri Dec 25 10:00:00 2026"], "bob");
+        ok("seen: managed presence replies bind the nick, and only expose a recognized date",
+            visit.seen && !visit.lastSeen.length && lastSeen.seen && lastSeen.lastSeen == "Fri Dec 25 10:00:00 2026"
+            && !parseSeen(g21, ["Nick: eve"], "bob").seen
+            && !parseSeen(g21, ["Nick: bob", "Channel: #hidden"], "bob").seen);
+        auto secret = parseSeen(g21, ["bob (u@host.example) was last seen joining #hidden 2 hours ago."], "bob");
+        ok("seen: a channel visit says only that the person was seen",
+            !secret.problem.length && secret.seen && !secret.lastSeen.length);
+        auto quit = parseSeen(g21, ["bob (u@host.example) was last seen quitting (Quit: bye) 2 hours ago",
+            "(Fri Dec 25 10:00:00 2026)."], "bob");
+        ok("seen: a quit gives its time", quit.seen && quit.lastSeen == "Fri Dec 25 10:00:00 2026");
+        auto forged = parseSeen(g21, ["bob (u@h) was last seen quitting (x) was last seen connecting 1 ago (never)) 2 hours "
+            ~ "ago (Fri Dec 25 10:00:00 2026)."], "bob");
+        auto wrongTime = parseSeen(g21, ["bob (u@h) was last seen quitting (bye) 2 hours ago (private text)."], "bob");
+        ok("seen: a quit message or non-date text cannot supply the time",
+            !forged.lastSeen.length && wrongTime.seen && !wrongTime.lastSeen.length);
+        auto none = parseSeen(g21, ["I have not seen bob."], "bob");
+        ok("seen: never seen, someone else and unknown text are told apart", !none.problem.length && !none.seen
+            && parseSeen(g21, ["I have not seen eve."], "bob").problem == "unrecognised_reply"
+            && parseSeen(g21, ["bob is around."], "bob").problem == "unrecognised_reply"
+            && parseSeen(g21, ["Access denied."], "bob").problem == "denied");
+    }
+
+    // SAY / ACT.
+    {
+        enum bot = "Helper!bot@services.test";
+        bool spoke(string prefix, string target, string text, string line, string command = "PRIVMSG") {
+            ServiceEffect e;
+            e.command = command;
+            e.prefix = prefix;
+            e.params = [target, text];
+            return botSpoke(e, (string a, string b) => same(a, b), "#c", line, bot);
+        }
+        ok("say: the assigned bot's exact line confirms", spoke(bot, "#c", "hello", "hello")
+            && spoke(bot, "#c", "\x01ACTION waves\x01", "\x01ACTION waves\x01"));
+        ok("say: another sender, host, channel, text or command does not",
+            !spoke("Other!bot@services.test", "#c", "hello", "hello")
+            && !spoke("Helper!bot@elsewhere.test", "#c", "hello", "hello")
+            && !spoke("Helper", "#c", "hello", "hello") && !spoke(bot, "#d", "hello", "hello")
+            && !spoke(bot, "#c", "hello there", "hello") && !spoke(bot, "#c", "waves", "\x01ACTION waves\x01")
+            && !spoke(bot, "#c", "hello", "hello", "NOTICE"));
+    }
 }
 
 /// Consumer-visible parser and outcome checks over the exact source reply
@@ -4421,6 +5872,7 @@ void channelServicesChecks(void delegate(string name, bool cond) ok) {
             && locks.locks.length == 2 && !locks.locks[0].param.length && locks.locks[1].param == "50");
     }
 
+    menuServicesChecks(ok, g21, g20);
     relayServicesChecks(ok, g21, g20);
 
     // 2.0 (no +reply, no LineWrapper): INFO's last row must not join the
