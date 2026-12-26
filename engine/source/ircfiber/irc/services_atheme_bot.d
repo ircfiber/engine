@@ -2,21 +2,24 @@ module ircfiber.irc.services_atheme_bot;
 
 import std.algorithm : any, canFind, endsWith, startsWith;
 import std.array : split;
-import std.conv : to;
-import std.string : strip;
+import std.conv : ConvException, to;
+import std.string : icmp, indexOf, strip;
 import vibe.data.json : Json;
 
 import ircfiber.irc.services;
 import ircfiber.irc.services_atheme;
+import ircfiber.irc.services_grammar : isAthemeVersion;
 import ircfiber.irc.services_identity : printfCapture;
-import ircfiber.irc.services_operation : putServiceCapability, requireServicesRevision, serviceParam, servicesRevision;
+import ircfiber.irc.services_operation : HelpEvidence, frameComplete, putServiceCapability,
+    requireServicesRevision, serviceParam, servicesRevision;
 import ircfiber.services.config : ServiceId, isValidServiceNick;
-import ircfiber.services.protocol : ServiceAction, ServiceStatus;
+import ircfiber.services.protocol : ServiceAction, ServiceStatus, canonicalServicesSpacing, enforceServiceWireLimit;
 
 void registerAthemeBotOperations() {
     registerAtheme(ServiceAction.botList, &botList);
     foreach (a; [ServiceAction.botInfo, ServiceAction.botAssign, ServiceAction.botUnassign,
-            ServiceAction.botAdd, ServiceAction.botRemove, ServiceAction.botMain, ServiceAction.botFantasy])
+            ServiceAction.botAdd, ServiceAction.botRemove, ServiceAction.botMain, ServiceAction.botFantasy,
+            ServiceAction.botSay, ServiceAction.botAct])
         registerAtheme(a, &botChannel);
 }
 
@@ -74,8 +77,10 @@ private struct BotState {
     bool several;
     bool fantasy;
     bool noBot;
+    bool sayCaller;
     bool authorityKnown;
     bool canSet;
+    bool canSpeak;
     string[] others;
 
     bool has(ServicesTransaction txn, string bot) const {
@@ -117,7 +122,7 @@ private bool parseInfo(ServicesTransaction txn, string channel, string[] lines, 
         switch (option.strip) {
             case "Fantasy": b.fantasy = true; break;
             case "No bot": b.noBot = true; break;
-            case "Say Caller": break;
+            case "Say Caller": b.sayCaller = true; break;
             default: return false;
         }
     }
@@ -130,6 +135,7 @@ private Json botView(string channel, const ref BotState b) {
     if (b.registered) {
         j["assignedBot"] = b.main.length ? Json(b.main) : Json(null);
         if (b.main.length) j["fantasy"] = b.fantasy;
+        if (b.sayCaller) j["sayCaller"] = true;
         if (b.several) {
             auto others = Json.emptyArray;
             foreach (nick; b.others) others ~= Json(["nick": Json(nick)]);
@@ -139,7 +145,59 @@ private Json botView(string channel, const ref BotState b) {
     return j;
 }
 
-private Json botCaps(ServicesTransaction txn, const ref BotState b) {
+private struct BotSpeech {
+    HelpEvidence say;
+    HelpEvidence act;
+    ServicesWhois bot;
+}
+
+private HelpEvidence speechPrerequisite(ServicesTransaction txn, string channel, const ref BotState b) {
+    if (!b.registered) return HelpEvidence("unsupported", "channel_unregistered");
+    if (!b.main.length) return HelpEvidence("unsupported", "no_bot_assigned");
+    if (txn.actor.state != ServicesActorState.account) return HelpEvidence("denied", "not_identified");
+    if (!b.authorityKnown) return HelpEvidence("unknown", "authority_unavailable");
+    if (!b.canSpeak) return HelpEvidence("denied", "denied");
+    // The native command needs a live channel; the caller must also be there to see the effect.
+    string prefixes;
+    if (!txn.ownChannelStatus(channel, prefixes)) return HelpEvidence("denied", "not_in_channel");
+    return HelpEvidence("allowed");
+}
+
+private HelpEvidence speechHelp(const ref ServiceFrame f, string verb) {
+    if (!frameComplete(f)) return HelpEvidence("unknown", "help_unavailable");
+    const syntax = "Syntax: " ~ verb ~ " <chan> <text>";
+    const missing = "No such command " ~ verb ~ ".";
+    const noHelp = "No help available for " ~ verb ~ ".";
+    bool offered;
+    foreach (ref row; f.lines) {
+        if (row.plain == missing) return HelpEvidence("unsupported", "command_unavailable");
+        if (row.plain == noHelp || row.plain.startsWith("Output limit ("))
+            return HelpEvidence("unknown", "help_unavailable");
+        if (row.plain == syntax) offered = true;
+    }
+    return offered ? HelpEvidence("allowed") : HelpEvidence("unknown", "help_unavailable");
+}
+
+private void readBotSpeech(ServicesTransaction txn, string channel, const ref BotState b,
+        void delegate(BotSpeech) done) {
+    if (speechPrerequisite(txn, channel, b).state != "allowed") return done(BotSpeech.init);
+    const main = b.main;
+    txn.frame(ServiceFrameSpec(["HELP SAY", "HELP ACT"]), (ServiceFrame f) {
+        BotSpeech speech;
+        speech.say = speechHelp(f, "SAY");
+        speech.act = speechHelp(f, "ACT");
+        if (speech.say.state != "allowed" && speech.act.state != "allowed") return done(speech);
+        txn.whois(main, (ServicesWhois who) {
+            if (who.complete && who.present && txn.sameNick(who.nick, main) && who.ident.length
+                    && who.host.length && icmp(who.server, txn.endpoint.server) == 0)
+                speech.bot = who;
+            done(speech);
+        });
+    });
+}
+
+private Json botCaps(ServicesTransaction txn, string channel, const ref BotState b,
+        const ref BotSpeech speech) {
     Json caps;
     putServiceCapability(caps, ServiceAction.botInfo, "allowed");
     foreach (a; [ServiceAction.botAssign, ServiceAction.botUnassign, ServiceAction.botAdd,
@@ -155,6 +213,17 @@ private Json botCaps(ServicesTransaction txn, const ref BotState b) {
         else if (!b.authorityKnown) putServiceCapability(caps, a, "unknown", "authority_unavailable");
         else if (!b.canSet) putServiceCapability(caps, a, "denied", "denied");
         else putServiceCapability(caps, a, "service_checked");
+    }
+    const prerequisite = speechPrerequisite(txn, channel, b);
+    foreach (a; [ServiceAction.botSay, ServiceAction.botAct]) {
+        HelpEvidence cap = prerequisite;
+        if (cap.state == "allowed") {
+            cap = a == ServiceAction.botSay ? speech.say : speech.act;
+            if (!cap.state.length) cap = HelpEvidence("unknown", "help_unavailable");
+            if (cap.state == "allowed" && !speech.bot.present)
+                cap = HelpEvidence("unknown", "assigned_bot_unverified");
+        }
+        putServiceCapability(caps, a, cap.state, cap.reasonCode);
     }
     return caps;
 }
@@ -172,13 +241,16 @@ private void botChannel(ServicesTransaction txn) {
         if (!parseInfo(txn, channel, lines, before)) return athemeFailed(txn, lines);
         if (!before.registered || txn.actor.state != ServicesActorState.account) return botState(txn, channel, before);
         txn.resolveService(ServiceId.chanServ, (bool ok, string reason, ServicesEndpoint ep) {
-            if (!ok) return botState(txn, channel, before);
+            if (!ok || !isAthemeVersion(ep.version_)) return botState(txn, channel, before);
             athemeFrame(txn, ServiceId.chanServ, "STATUS " ~ channel, false, (ServiceFrame status, string[] rows) {
                 string[] caps;
                 if (rows.length == 1 && printfCapture("You have access flags +%s on %s.", rows[0], [true, true], caps)
-                        && txn.sameNick(caps[1], channel)) {
+                        && txn.sameNick(caps[1], channel) && caps[0].length
+                        && !caps[0].any!(c => !"vVoOtsriRfhHAFqabe".canFind(c))) {
                     before.authorityKnown = true;
                     before.canSet = caps[0].canFind('s');
+                    // bottalk accepts CA_OP or CA_AUTOOP; CA_SET is for bot administration.
+                    before.canSpeak = caps[0].canFind('o') || caps[0].canFind('O');
                 } else if (rows.length == 1 && (boundReply(txn, rows[0], "You have no special access to %s.", channel)
                         || boundReply(txn, rows[0], "You are banned from %s.", channel))) {
                     before.authorityKnown = true;
@@ -194,9 +266,10 @@ private void botState(ServicesTransaction txn, string channel, BotState before) 
     const enabled = serviceParam(txn, "enabled") == "true";
     const a = txn.request.action;
     const info = "INFO " ~ channel;
-    void apply() {
+    const speaking = a == ServiceAction.botSay || a == ServiceAction.botAct;
+    void apply(BotSpeech speech) {
         const view = botView(channel, before);
-        const caps = botCaps(txn, before);
+        const caps = botCaps(txn, channel, before, speech);
         const revision = servicesRevision(txn, view);
         if (a == ServiceAction.botInfo) {
             txn.complete(ServiceStatus.confirmed, "", view, revision, caps);
@@ -204,7 +277,16 @@ private void botState(ServicesTransaction txn, string channel, BotState before) 
         }
         if (!requireServicesRevision(txn, revision, view, caps)) return;
         const cap = caps[a.to!string];
-        if (cap["state"].get!string != "service_checked") {
+        const state = cap["state"].get!string;
+        if (speaking) {
+            if (state != "allowed") {
+                txn.complete(state == "denied" ? ServiceStatus.rejected : ServiceStatus.unavailable,
+                    cap["reasonCode"].get!string, view, revision, caps);
+                return;
+            }
+            return botSpeak(txn, channel, before.sayCaller, speech.bot, view, revision, caps);
+        }
+        if (state != "service_checked") {
             txn.complete(ServiceStatus.rejected, cap["reasonCode"].get!string, view, revision, caps);
             return;
         }
@@ -272,11 +354,98 @@ private void botState(ServicesTransaction txn, string channel, BotState before) 
                 }
                 after.authorityKnown = before.authorityKnown;
                 after.canSet = before.canSet;
+                after.canSpeak = before.canSpeak;
                 const next = botView(channel, after);
+                const BotSpeech speechNotRead;
                 txn.complete(expected ? ServiceStatus.confirmed : ServiceStatus.unconfirmed,
-                    expected ? "" : "readback_mismatch", next, servicesRevision(txn, next), botCaps(txn, after));
+                    expected ? "" : "readback_mismatch", next, servicesRevision(txn, next),
+                    botCaps(txn, channel, after, speechNotRead));
             });
         });
     }
-    apply();
+    if (a == ServiceAction.botInfo || speaking) readBotSpeech(txn, channel, before, &apply);
+    else apply(BotSpeech.init);
+}
+
+private void botSpeak(ServicesTransaction txn, string channel, bool sayCaller, ServicesWhois bot,
+        Json view, string revision, Json caps) {
+    const text = serviceParam(txn, "text");
+    if (!text.length) return txn.complete(ServiceStatus.rejected, "empty_text");
+    if (!canonicalServicesSpacing(text)) return txn.complete(ServiceStatus.rejected, "noncanonical_spacing");
+    const action = txn.request.action == ServiceAction.botAct;
+    const body = (action ? "ACT " : "SAY ") ~ channel ~ " " ~ text;
+    if (!txn.fits(body)) return txn.complete(ServiceStatus.rejected, "line_too_long");
+
+    string spoken = text;
+    const nick = txn.ownNick();
+    if (sayCaller) {
+        if (!nick.length) return txn.complete(ServiceStatus.unavailable, "identity_unavailable");
+        // Atheme's get_source_name: live IRC nick, plus the account when they differ.
+        const account = txn.actor.account;
+        const caller = txn.sameNick(nick, account) ? nick : nick ~ " (" ~ account ~ ")";
+        spoken = "(" ~ caller ~ ") " ~ text;
+    }
+    const line = action ? "\x01ACTION " ~ spoken ~ "\x01" : spoken;
+    size_t limit = 512;
+    if (const advertised = txn.isupport("LINELEN")) {
+        try {
+            const n = advertised.to!size_t;
+            if (n >= 64 && n < limit) limit = n;
+        } catch (ConvException) {} // Keep the IRC default on malformed ISUPPORT.
+    }
+    try {
+        // Bound the service's output too: its prefix and SAYCALLER/CTCP overhead differ from ours.
+        enforceServiceWireLimit(channel, line, limit, bot.nick.length + bot.ident.length + bot.host.length + 4);
+    } catch (Exception) {
+        return txn.complete(ServiceStatus.rejected, "line_too_long");
+    }
+
+    bool matches(const ref ServiceEffect e) {
+        if (!e.afterBody || e.command != "PRIVMSG" || e.params.length != 2
+                || !txn.sameNick(e.params[0], channel) || e.params[1] != line) return false;
+        const bang = e.prefix.indexOf('!');
+        const at = e.prefix.indexOf('@');
+        return bang > 0 && at > bang && txn.sameNick(e.prefix[0 .. bang], bot.nick)
+            && e.prefix[bang + 1 .. at] == bot.ident && icmp(e.prefix[at + 1 .. $], bot.host) == 0;
+    }
+    bool heard(const ref ServiceFrame f) {
+        foreach (ref e; f.effects) if (matches(e)) return true;
+        return false;
+    }
+    const invalid = "Invalid " ~ txn.endpoint.nick ~ " command.";
+    string refusal(const ref ServiceFrame f) {
+        foreach (ref row; f.lines) {
+            if (row.plain == "You are not authorized to perform this operation."
+                    || row.plain == "You are not authorized to perform this command.") return "denied";
+            if (row.plain == "You are not logged in.") return "not_identified";
+            if (row.plain == invalid) return "module_unavailable";
+            if (boundReply(txn, row.plain, "%s does not have a bot assigned.", channel)) return "no_bot_assigned";
+            if (boundReply(txn, row.plain, "%s is frozen.", channel)) return "denied";
+        }
+        return "";
+    }
+
+    auto spec = ServiceFrameSpec([body], ServiceFrameKind.observe,
+        (const ref ServiceFrame f) => heard(f) || refusal(f).length != 0, null, true);
+    spec.matchEffectMessage = &matches;
+    spec.preflight = () {
+        string prefixes;
+        return txn.ownChannelStatus(channel, prefixes) && (!sayCaller || txn.ownNick() == nick);
+    };
+    txn.frame(spec, (ServiceFrame f) {
+        if (!frameComplete(f)) {
+            const why = f.outcome == ServiceFrameOutcome.deadline && txn.mutated
+                ? "no_effect_observed" : f.reason.length ? f.reason : "frame_incomplete";
+            txn.complete(txn.mutated ? ServiceStatus.unconfirmed : ServiceStatus.unavailable, why);
+            return;
+        }
+        const failed = refusal(f);
+        const observed = heard(f);
+        if (failed.length && !observed) {
+            txn.complete(failed == "module_unavailable" ? ServiceStatus.unavailable : ServiceStatus.rejected, failed);
+            return;
+        }
+        if (observed && !failed.length) txn.complete(ServiceStatus.confirmed, "", view, revision, caps);
+        else txn.complete(ServiceStatus.unconfirmed, observed ? "ambiguous_effect" : "no_effect_observed");
+    });
 }

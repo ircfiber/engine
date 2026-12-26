@@ -55,7 +55,7 @@ import ircfiber.irc.services;
 import ircfiber.irc.services_grammar : AnopeGrammar, candidateAnopeGrammar, anopeRelease, AnopeRelease;
 import ircfiber.irc.services_operation;
 import ircfiber.services.config : isValidServiceNick;
-import ircfiber.services.config : ServiceId;
+import ircfiber.services.config : ServiceId, ServicesProvider;
 import ircfiber.services.protocol : ServiceAction, ServiceStatus, AccessProvider, LockChange;
 
 // ── Source grammar (exact English msgids) ─────────────────────────────────
@@ -5321,47 +5321,48 @@ private final class RelayChangeOperation : ChannelOperation {
 
 /// Installs every channel*, bot* and relay* adapter.
 void registerChannelServicesOperations() {
-    registerServicesOperation(ServiceAction.channelInfo, new ChannelInfoOperation);
-    registerServicesOperation(ServiceAction.channelRegister, new ChannelRegisterOperation);
-    registerServicesOperation(ServiceAction.channelAccessList, new ChannelAccessListOperation);
-    registerServicesOperation(ServiceAction.channelAccessSet, new ChannelAccessSetOperation);
-    registerServicesOperation(ServiceAction.channelAccessRemove, new ChannelAccessRemoveOperation);
-    registerServicesOperation(ServiceAction.channelTopicSet, new ChannelTopicSetOperation);
-    registerServicesOperation(ServiceAction.channelTopicLock, new ChannelOptionOperation(true));
-    registerServicesOperation(ServiceAction.channelKeepTopic, new ChannelOptionOperation(false));
-    registerServicesOperation(ServiceAction.channelModeLockList, new ChannelModeLockListOperation);
-    registerServicesOperation(ServiceAction.channelModeLockChange, new ChannelModeLockChangeOperation);
-    registerServicesOperation(ServiceAction.channelAkickList, new ChannelAkickListOperation);
-    registerServicesOperation(ServiceAction.channelAkickAdd, new ChannelAkickChangeOperation(true));
-    registerServicesOperation(ServiceAction.channelAkickRemove, new ChannelAkickChangeOperation(false));
-    registerServicesOperation(ServiceAction.botList, new BotListOperation);
-    registerServicesOperation(ServiceAction.botInfo, new BotInfoOperation);
-    registerServicesOperation(ServiceAction.botAssign, new BotChangeOperation(BotChange.assign));
-    registerServicesOperation(ServiceAction.botUnassign, new BotChangeOperation(BotChange.unassign));
-    registerServicesOperation(ServiceAction.botAdd, new BotChangeOperation(BotChange.add));
-    registerServicesOperation(ServiceAction.botRemove, new BotChangeOperation(BotChange.remove));
-    registerServicesOperation(ServiceAction.botMain, new BotChangeOperation(BotChange.main_));
-    registerServicesOperation(ServiceAction.botGreet, new BotChangeOperation(BotChange.greet));
-    registerServicesOperation(ServiceAction.botFantasy, new BotChangeOperation(BotChange.fantasy));
-    registerServicesOperation(ServiceAction.relayStatus, new RelayStatusOperation);
-    registerServicesOperation(ServiceAction.relayPair, new RelayChangeOperation(RelayChange.pair));
-    registerServicesOperation(ServiceAction.relayApprove, new RelayChangeOperation(RelayChange.approve));
-    registerServicesOperation(ServiceAction.relayDirection, new RelayChangeOperation(RelayChange.direction));
-    registerServicesOperation(ServiceAction.relayPause, new RelayChangeOperation(RelayChange.pause));
-    registerServicesOperation(ServiceAction.relayResume, new RelayChangeOperation(RelayChange.resume));
-    registerServicesOperation(ServiceAction.relayDisconnect, new RelayChangeOperation(RelayChange.disconnect));
-    registerServicesOperation(ServiceAction.channelOptionList, new ChannelSettingsListOperation);
-    registerServicesOperation(ServiceAction.channelOptionSet, new ChannelSettingSetOperation);
-    registerServicesOperation(ServiceAction.channelEntryMessageList, new ChannelEntryListOperation);
-    registerServicesOperation(ServiceAction.channelEntryMessageAdd, new ChannelEntryChangeOperation(true));
-    registerServicesOperation(ServiceAction.channelEntryMessageRemove, new ChannelEntryChangeOperation(false));
+    enum provider = ServicesProvider.anope;
+    registerServicesOperation(provider, ServiceAction.channelInfo, new ChannelInfoOperation);
+    registerServicesOperation(provider, ServiceAction.channelRegister, new ChannelRegisterOperation);
+    registerServicesOperation(provider, ServiceAction.channelAccessList, new ChannelAccessListOperation);
+    registerServicesOperation(provider, ServiceAction.channelAccessSet, new ChannelAccessSetOperation);
+    registerServicesOperation(provider, ServiceAction.channelAccessRemove, new ChannelAccessRemoveOperation);
+    registerServicesOperation(provider, ServiceAction.channelTopicSet, new ChannelTopicSetOperation);
+    registerServicesOperation(provider, ServiceAction.channelTopicLock, new ChannelOptionOperation(true));
+    registerServicesOperation(provider, ServiceAction.channelKeepTopic, new ChannelOptionOperation(false));
+    registerServicesOperation(provider, ServiceAction.channelModeLockList, new ChannelModeLockListOperation);
+    registerServicesOperation(provider, ServiceAction.channelModeLockChange, new ChannelModeLockChangeOperation);
+    registerServicesOperation(provider, ServiceAction.channelAkickList, new ChannelAkickListOperation);
+    registerServicesOperation(provider, ServiceAction.channelAkickAdd, new ChannelAkickChangeOperation(true));
+    registerServicesOperation(provider, ServiceAction.channelAkickRemove, new ChannelAkickChangeOperation(false));
+    registerServicesOperation(provider, ServiceAction.botList, new BotListOperation);
+    registerServicesOperation(provider, ServiceAction.botInfo, new BotInfoOperation);
+    registerServicesOperation(provider, ServiceAction.botAssign, new BotChangeOperation(BotChange.assign));
+    registerServicesOperation(provider, ServiceAction.botUnassign, new BotChangeOperation(BotChange.unassign));
+    registerServicesOperation(provider, ServiceAction.botAdd, new BotChangeOperation(BotChange.add));
+    registerServicesOperation(provider, ServiceAction.botRemove, new BotChangeOperation(BotChange.remove));
+    registerServicesOperation(provider, ServiceAction.botMain, new BotChangeOperation(BotChange.main_));
+    registerServicesOperation(provider, ServiceAction.botGreet, new BotChangeOperation(BotChange.greet));
+    registerServicesOperation(provider, ServiceAction.botFantasy, new BotChangeOperation(BotChange.fantasy));
+    registerServicesOperation(provider, ServiceAction.relayStatus, new RelayStatusOperation);
+    registerServicesOperation(provider, ServiceAction.relayPair, new RelayChangeOperation(RelayChange.pair));
+    registerServicesOperation(provider, ServiceAction.relayApprove, new RelayChangeOperation(RelayChange.approve));
+    registerServicesOperation(provider, ServiceAction.relayDirection, new RelayChangeOperation(RelayChange.direction));
+    registerServicesOperation(provider, ServiceAction.relayPause, new RelayChangeOperation(RelayChange.pause));
+    registerServicesOperation(provider, ServiceAction.relayResume, new RelayChangeOperation(RelayChange.resume));
+    registerServicesOperation(provider, ServiceAction.relayDisconnect, new RelayChangeOperation(RelayChange.disconnect));
+    registerServicesOperation(provider, ServiceAction.channelOptionList, new ChannelSettingsListOperation);
+    registerServicesOperation(provider, ServiceAction.channelOptionSet, new ChannelSettingSetOperation);
+    registerServicesOperation(provider, ServiceAction.channelEntryMessageList, new ChannelEntryListOperation);
+    registerServicesOperation(provider, ServiceAction.channelEntryMessageAdd, new ChannelEntryChangeOperation(true));
+    registerServicesOperation(provider, ServiceAction.channelEntryMessageRemove, new ChannelEntryChangeOperation(false));
     foreach (change; [LiveChange.sync, LiveChange.up, LiveChange.down, LiveChange.invite])
-        registerServicesOperation(liveAction(change), new ChannelLiveOperation(change));
-    registerServicesOperation(ServiceAction.channelClonePreview, new ChannelCloneOperation(true));
-    registerServicesOperation(ServiceAction.channelClone, new ChannelCloneOperation(false));
-    registerServicesOperation(ServiceAction.channelSeen, new ChannelSeenOperation);
-    registerServicesOperation(ServiceAction.botSay, new BotSpeakOperation(false));
-    registerServicesOperation(ServiceAction.botAct, new BotSpeakOperation(true));
+        registerServicesOperation(provider, liveAction(change), new ChannelLiveOperation(change));
+    registerServicesOperation(provider, ServiceAction.channelClonePreview, new ChannelCloneOperation(true));
+    registerServicesOperation(provider, ServiceAction.channelClone, new ChannelCloneOperation(false));
+    registerServicesOperation(provider, ServiceAction.channelSeen, new ChannelSeenOperation);
+    registerServicesOperation(provider, ServiceAction.botSay, new BotSpeakOperation(false));
+    registerServicesOperation(provider, ServiceAction.botAct, new BotSpeakOperation(true));
 }
 
 // ── Source-backed parser/transition checks ────────────────────────────────

@@ -8,13 +8,13 @@ import std.string : strip;
 import ircfiber.irc.services;
 import ircfiber.irc.services_grammar : isAthemeVersion;
 import ircfiber.irc.services_operation : frameComplete, servicePlainLines;
-import ircfiber.services.config : ServiceId;
+import ircfiber.services.config : ServiceId, ServicesProvider;
 import ircfiber.services.protocol : ServiceAction, ServiceStatus;
 
 alias AthemeRun = void function(ServicesTransaction);
 
 void registerAtheme(ServiceAction action, AthemeRun run) {
-    registerServicesOperation(action, new AthemeOperation(run));
+    registerServicesOperation(ServicesProvider.atheme, action, new AthemeOperation(run));
 }
 
 private final class AthemeOperation : ServicesOperation {

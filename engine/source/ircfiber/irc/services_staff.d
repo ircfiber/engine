@@ -56,12 +56,13 @@ import ircfiber.irc.services : ServicesOperation, ServicesTransaction, ServicesE
 import ircfiber.irc.services_grammar : AnopeGrammar, AnopeRelease, anopeRelease, candidateAnopeGrammar;
 import ircfiber.irc.services_operation : HelpEvidence, readServicesActionHelp, frameComplete, servicesRevision,
     putServiceCapability, serviceParam;
+import ircfiber.services.config : ServicesProvider;
 import ircfiber.services.protocol : ServiceAction, ServiceStatus;
 
 /// Installs the staff adapters (operStats, akill*, hostWaiting/Activate/
 /// Reject, globalQueue/Send).
 void registerStaffServicesOperations() {
-    foreach (a; STAFF_ACTIONS) registerServicesOperation(a, new StaffOperation(a));
+    foreach (a; STAFF_ACTIONS) registerServicesOperation(ServicesProvider.anope, a, new StaffOperation(a));
 }
 
 private immutable ServiceAction[] STAFF_ACTIONS = [

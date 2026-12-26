@@ -209,6 +209,10 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         case ServiceAction.akillRemove: return [syntax("AKILL", "DEL {mask | entry-num | list | id}")];
         case ServiceAction.globalQueue: return servicesReadSyntax(ServiceReadSyntax.queueList, v21);
         case ServiceAction.globalSend: return [syntax("GLOBAL", v21 ? "[message]" : "message")];
+        // Atheme-only forms must never use the Anope HELP catalog.
+        case ServiceAction.groupInfo: case ServiceAction.memoOpsInfo:
+        case ServiceAction.memoSendGroup: case ServiceAction.memoSendOps:
+        case ServiceAction.channelRecover: case ServiceAction.channelBanSearch: return null;
         // These fixed state reads establish their own compatibility and do
         // not have an additional command HELP gate.
         case ServiceAction.discover:

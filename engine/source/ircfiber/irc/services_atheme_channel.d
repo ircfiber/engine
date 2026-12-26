@@ -1,8 +1,8 @@
 /**
  * ChanServ operation adapters for Atheme 7.2 and 7.3 (channel* actions).
  *
- * Grammar authority: `modules/chanserv/{info,status,flags,template,topic,
- * akick,register,set_*,help}.c` and `libathemecore/{account,flags,
+ * Grammar authority: `modules/chanserv/{info,status,flags,template,topic,why,
+ * akick,register,set_*,antiflood,sync,recover,bansearch,clone,help}.c` and `libathemecore/{account,flags,
  * commandtree,commandhelp,services}.c` of both releases. Only the command and
  * reply grammar is used here. Replies are read in English; an account with
  * another `SET LANGUAGE` reads as unrecognised, never as a guess.
@@ -36,9 +36,10 @@ import std.uni : icmp;
 import vibe.data.json : Json;
 
 import ircfiber.irc.services;
-import ircfiber.irc.services_grammar : ServicesFamily, servicesFamily;
+import ircfiber.irc.services_grammar : isAthemeVersion, ServicesFamily, servicesFamily;
 import ircfiber.irc.services_operation;
-import ircfiber.services.protocol : ServiceAction, ServiceStatus;
+import ircfiber.services.config : ServiceId, ServicesProvider;
+import ircfiber.services.protocol : ServiceAction, ServiceStatus, groupIdentifier;
 
 // ── Reply text ────────────────────────────────────────────────────────────
 
@@ -115,8 +116,8 @@ private string refusalOf(string line, string channel, Same same) {
     string[] caps;
     if (says(line, "Channel %s is not registered.", caps) || says(line, "%s is not registered.", caps))
         return same(caps[0], channel) ? "channel_unregistered" : "target_unregistered";
-    if (says(line, "%s is closed.") || says(line, "%s has been closed down by the %s administration."))
-        return "channel_closed";
+    if (says(line, "%s is closed.", caps) || says(line, "%s has been closed down by the %s administration.", caps))
+        return same(caps[0], channel) ? "channel_closed" : "target_closed";
     if (line == "You are not authorized to perform this operation."
             || line == "You are not authorized to perform this command."
             || line == "You are not authorized to execute this command."
@@ -261,6 +262,47 @@ private struct Lock {
     string param;
 }
 
+private struct Setting {
+    string option;
+    string nativeName;
+}
+
+private immutable Setting[] SETTINGS = [
+    Setting("restricted", "RESTRICTED"),
+    // Both providers enforce access-list authority for elevated channel prefixes.
+    Setting("secureOps", "SECURE"),
+    Setting("privateChannel", "PRIVATE"),
+    Setting("guard", "GUARD"),
+    Setting("pubAcl", "PUBACL"),
+    Setting("verbose", "VERBOSE"),
+    Setting("antiflood", "ANTIFLOOD"),
+];
+
+private struct FloodMode { string wire, value; }
+private immutable FloodMode[] FLOOD_MODES = [
+    FloodMode("QUIET", "quiet"), FloodMode("KICKBAN", "kickBan"), FloodMode("AKILL", "aKill"),
+];
+
+private enum Offered { unknown, no, yes }
+
+private struct ChannelHelp {
+    bool asked;
+    bool commandsRead;
+    bool settingsRead;
+    string[] commands;
+    string[] settings;
+
+    Offered command(string name) const {
+        if (!commandsRead) return Offered.unknown;
+        return commands.canFind(name) ? Offered.yes : Offered.no;
+    }
+
+    Offered setting(string name) const {
+        if (!settingsRead) return Offered.unknown;
+        return settings.canFind(name) ? Offered.yes : Offered.no;
+    }
+}
+
 private enum Part : uint {
     info = 1,
     status = 2,
@@ -269,6 +311,8 @@ private enum Part : uint {
     /// Which commands this network's ChanServ has; asked once per connection.
     commands = 16,
     roles = 32,
+    /// Reprove the loaded command tree for options and SYNC.
+    currentCommands = 64,
 }
 
 private struct Channel {
@@ -276,14 +320,23 @@ private struct Channel {
     // INFO
     bool infoRead;
     bool registered;
+    string canonicalName;
     string founder;
     bool keepTopic;
     bool topicLock;
     bool limitFlags;
     string lockText;
     bool lockCut;
+    bool optionsRead;
+    bool[SETTINGS.length] options;
+    bool verboseOps;
+    bool floodModeSeen;
+    bool floodModeAbsentKnown;
+    string floodMode;
+    ChannelHelp help;
     // STATUS
     bool statusRead;
+    string statusRefusal;
     Flags mine;
     // FLAGS
     bool listRead;
@@ -310,6 +363,22 @@ private bool field(string line, string label, out string value) {
     return true;
 }
 
+/// Stock INFO omits Flags when empty, not when PRIVATE hides the founder or
+/// other details. Only infer OFF from that omission in recognisable English INFO.
+private bool isOtherInfoRow(string line) {
+    foreach (label; ["Successor", "Last used", "URL", "Email", "Entrymsg", "Metadata", "Prefix"]) {
+        string value;
+        if (field(line, label, value)) return true;
+    }
+    return says(line, "%s custom metadata entry not shown.")
+        || says(line, "%s custom metadata entries not shown.")
+        || says(line, "Use /msg %s TAXONOMY %s to view it.")
+        || says(line, "Use /msg %s TAXONOMY %s to view them.")
+        || says(line, "%s was MARKED by %s on %s (%s).")
+        || says(line, "%s was CLOSED by %s on %s (%s).")
+        || says(line, "%s is temporarily holding this channel.");
+}
+
 private bool parseInfo(ref Cursor c, Same same, ref Channel s) {
     const why = takeRefusal(c, s.name, same);
     if (why.length) {
@@ -320,35 +389,60 @@ private bool parseInfo(ref Cursor c, Same same, ref Channel s) {
     string line;
     string[] caps;
     if (!c.next(line) || !says(line, "Information on %s:", caps) || !same(caps[0], s.name)) return false;
-    bool flagsSeen;
+    s.canonicalName = caps[0];
+    bool flagsSeen, flagsValid, registeredRow, unknownRow, founderSeen;
     while (c.next(line)) {
         string v;
         if (line == "*** End of Info ***") {
             s.infoRead = s.registered = true;
+            s.optionsRead = flagsSeen ? flagsValid : registeredRow && !unknownRow;
+            s.floodModeAbsentKnown = registeredRow && !unknownRow;
             return true;
         }
-        if (field(line, "Founder", v)) { if (!s.founder.length) s.founder = v; }
-        else if (field(line, "Mode lock", v)) { if (!s.lockText.length) s.lockText = v; }
+        if (field(line, "Founder", v)) {
+            if (founderSeen) return false;
+            founderSeen = true;
+            s.founder = v;
+        } else if (field(line, "Mode lock", v)) { if (!s.lockText.length) s.lockText = v; }
         else if (line.startsWith("Mode lock is too long")) s.lockCut = true;
-        else if (!flagsSeen && field(line, "Flags", v)) {
+        else if (field(line, "Registered", v)) registeredRow = v.length != 0;
+        else if (field(line, "AntiFlood", v)) {
+            s.floodMode = "";
+            if (!s.floodModeSeen) {
+                if (v == "(default)") s.floodMode = "on";
+                else foreach (mode; FLOOD_MODES) if (mode.wire == v) { s.floodMode = mode.value; break; }
+            }
+            s.floodModeSeen = true;
+        } else if (field(line, "Flags", v)) {
+            if (flagsSeen) { flagsValid = false; continue; }
             flagsSeen = true;
+            flagsValid = v.length != 0;
             foreach (w; words(v)) {
                 if (w == "KEEPTOPIC") s.keepTopic = true;
                 else if (w == "TOPICLOCK") s.topicLock = true;
                 else if (w == "LIMITFLAGS") s.limitFlags = true;
+                else if (w == "VERBOSE_OPS") s.verboseOps = true;
+                else if (w != "HOLD" && w != "FANTASY" && w != "NOSYNC") {
+                    bool known;
+                    foreach (i, setting; SETTINGS)
+                        if (w == setting.nativeName) { s.options[i] = known = true; break; }
+                    if (!known) flagsValid = false;
+                }
             }
-        }
+        } else if (!isOtherInfoRow(line)) unknownRow = true;
     }
     return false;
 }
 
 private bool parseStatus(ref Cursor c, Same same, ref Channel s) {
-    if (takeRefusal(c, s.name, same).length) return true;
+    s.statusRefusal = takeRefusal(c, s.name, same);
+    if (s.statusRefusal.length) return true;
     string line;
     string[] caps;
     if (!c.next(line)) return false;
     if (says(line, "You have access flags %s on %s.", caps)) {
-        if (!same(caps[1], s.name) || !parseFlags(caps[0], s.mine)) return false;
+        if (!same(caps[1], s.name) || !caps[0].startsWith("+")
+                || !parseFlags(caps[0], s.mine) || !s.mine) return false;
     } else if (says(line, "You are banned from %s.", caps)) {
         if (!same(caps[0], s.name)) return false;
         s.mine = bit('b');
@@ -462,13 +556,18 @@ private bool parseRoles(ref Cursor c, string channel, Same same, out Role[] role
     return false;
 }
 
-/// Command names in one `HELP …` listing (`NAME   description`).
-private bool parseHelpListing(ref Cursor c, out string[] names) {
-    if (!c.seek((l) => says(l, "***** %s Help *****") && !says(l, "***** End of Help *****"))) return false;
+/// Command names in the pinned HELP COMMANDS or HELP SET listing.
+private bool parseHelpListing(ref Cursor c, string nick, Same same, bool subcommands, out string[] names) {
     string line;
-    c.next(line);
+    string[] caps;
+    if (!c.next(line) || !says(line, "***** %s Help *****", caps) || !same(caps[0], nick)) return false;
+    const heading = subcommands ? "The following subcommands are available:" : "The following commands are available:";
+    bool listed;
     while (c.next(line)) {
-        if (line == "***** End of Help *****") return true;
+        if (line == "***** End of Help *****") return listed && names.length != 0;
+        if (line.startsWith("***** ")) return false;
+        if (line == heading) { listed = true; continue; }
+        if (!listed) continue;
         const w = words(line);
         if (w.length > 1 && w[0].length > 1 && w[0].all!(ch => isUpper(ch) || isDigit(ch) || ch == '_')) names ~= w[0];
     }
@@ -480,25 +579,25 @@ private bool parseHelpListing(ref Cursor c, out string[] names) {
 private enum FACT_COMMANDS = "atheme.chanserv.commands";
 private enum FACT_ROLES = "atheme.chanserv.templates";
 
-/// Whether ChanServ has `command` (`AKICK`, `SET MLOCK`).
-private enum Offered { unknown, no, yes }
-
 /// Element 0 of a fact is a marker, so "asked, nothing found" is not null.
 private Offered offeredIn(const string[] fact, string command) {
     if (fact.length < 2) return Offered.unknown;
     return fact[1 .. $].canFind(command) ? Offered.yes : Offered.no;
 }
 
-/// Both listings, or null when either is not one.
-private string[] commandsFact(ref Cursor c) {
-    string[] main, sub;
-    if (!parseHelpListing(c, main) || !main.canFind("INFO") || !main.canFind("FLAGS")) return null;
+private ChannelHelp readChannelHelp(ref Cursor c, string nick, Same same) {
+    ChannelHelp help;
+    help.asked = true;
+    help.commandsRead = parseHelpListing(c, nick, same, false, help.commands);
+    if (help.commandsRead)
+        help.settingsRead = !help.commands.canFind("SET") || parseHelpListing(c, nick, same, true, help.settings);
+    return help;
+}
+
+private string[] commandsFact(const ref ChannelHelp help) {
     string[] fact = [""];
-    fact ~= main;
-    if (main.canFind("SET")) {
-        if (!parseHelpListing(c, sub) || !sub.length) return null;
-        foreach (name; sub) fact ~= "SET " ~ name;
-    }
+    if (help.commandsRead) fact ~= help.commands;
+    if (help.settingsRead) foreach (name; help.settings) fact ~= "SET " ~ name;
     return fact;
 }
 
@@ -553,12 +652,15 @@ private final class Job {
         s.name = channel;
         ServiceFrameSpec spec;
         if (parts & Part.info) {
-            s.infoRead = s.registered = s.keepTopic = s.topicLock = s.limitFlags = s.lockCut = false;
-            s.founder = s.lockText = s.refusal = "";
+            s.infoRead = s.registered = s.keepTopic = s.topicLock = s.limitFlags = s.lockCut = s.optionsRead = false;
+            s.options[] = false;
+            s.verboseOps = s.floodModeSeen = s.floodModeAbsentKnown = false;
+            s.canonicalName = s.founder = s.lockText = s.refusal = s.floodMode = "";
             spec.bodies ~= "INFO " ~ channel;
         }
         if (parts & Part.status) {
             s.statusRead = false;
+            s.statusRefusal = "";
             s.mine = 0;
             spec.bodies ~= "STATUS " ~ channel;
         }
@@ -573,7 +675,8 @@ private final class Job {
             spec.bodies ~= "AKICK " ~ channel ~ " LIST";
         }
         // The rest only adds to the view; it never fails the read.
-        const askCommands = (parts & Part.commands) && txn.serviceFact(FACT_COMMANDS) is null;
+        const askCommands = (parts & Part.currentCommands) != 0
+            || ((parts & Part.commands) && txn.serviceFact(FACT_COMMANDS) is null);
         const askRoles = (parts & Part.roles) && txn.serviceFact(FACT_ROLES) is null;
         if (askCommands) spec.bodies ~= ["HELP COMMANDS", "HELP SET"];
         if (askRoles) spec.bodies ~= "TEMPLATE";
@@ -591,8 +694,10 @@ private final class Job {
 
     private void readExtras(ref Cursor c, bool askCommands, bool askRoles, bool wantRoles, ref Channel s) {
         if (askCommands) {
-            auto fact = commandsFact(c);
-            txn.rememberServiceFact(FACT_COMMANDS, fact.length ? fact : [""]);
+            s.help = readChannelHelp(c, txn.endpoint.nick, same);
+            // Preserve the legacy cache's all-or-unknown contract.
+            txn.rememberServiceFact(FACT_COMMANDS,
+                s.help.commandsRead && s.help.settingsRead ? commandsFact(s.help) : [""]);
         }
         if (!wantRoles) return;
         Role[] own;
@@ -712,6 +817,13 @@ private Ack classify(const string[] lines, const Rule[] rules, string channel, S
     return ack;
 }
 
+/// A success for another channel is not evidence for this command.
+private Ack channelAck(const string[] lines, const Rule[] rules, string channel, Same same) {
+    auto ack = classify(lines, rules, channel, same);
+    if (ack.state == AckState.accepted && !same(ack.caps[0], channel)) return Ack.init;
+    return ack;
+}
+
 // ── Capabilities ──────────────────────────────────────────────────────────
 
 private struct Cap {
@@ -735,6 +847,28 @@ private Cap flagCap(bool identified, Offered offered, const ref Channel s, Flags
     if ((s.mine & needed) != needed) return Cap("denied", "denied");
     return offered == Offered.yes ? Cap("allowed") : Cap("service_checked", "service_authorization_required");
 }
+
+/// Channel controls require positive HELP and live STATUS, not service_checked.
+private Cap verifiedFlagCap(bool identified, Offered offered, const ref Channel s, Flags needed) {
+    const cap = flagCap(identified, offered, s, needed);
+    if (cap.state != "service_checked") return cap;
+    return offered == Offered.unknown ? Cap("unknown", "help_unavailable")
+        : Cap("unknown", "authority_unverified");
+}
+
+private Cap recoveryCap(Job job, const ref Channel s, string command) {
+    return verifiedFlagCap(job.identified, s.help.command(command), s, bit('R'));
+}
+
+private Cap banSearchCap(Offered offered) {
+    final switch (offered) {
+        case Offered.yes: return Cap("allowed");
+        case Offered.no: return Cap("unsupported", "module_unavailable");
+        case Offered.unknown: return Cap("unknown", "help_unavailable");
+    }
+}
+
+private enum CLONE_UNSUPPORTED = "clone_scope_unsupported";
 
 /// Changing the access list at all; `accessRefusal` judges the particular change.
 private Cap accessCap(bool identified, const ref Channel s) {
@@ -769,6 +903,80 @@ private Json channelView(const ref Channel s) {
         j["topicLocked"] = Json(s.topicLock);
     }
     return j;
+}
+
+/// STATUS is Atheme's effective user ACL, not a guess from direct FLAGS rows or
+/// WHY explanations (which can name host masks and private ban reasons).
+private bool hasAclView(const ref Channel s) {
+    return s.statusRead && (s.mine & bit('A')) != 0;
+}
+
+private bool hasInfoFlag(const ref Channel s, string name) {
+    if (!s.optionsRead) return false;
+    foreach (i, setting; SETTINGS) if (setting.nativeName == name) return s.options[i];
+    return false;
+}
+
+private bool memoChannelBasis(const ref Channel s, out Json basis) {
+    const pubAcl = hasInfoFlag(s, "PUBACL");
+    const aclView = hasAclView(s);
+    if (!s.registered || !s.statusRead || !s.canonicalName.length || !s.founder.length || (!pubAcl && !aclView))
+        return false;
+    basis = channelView(s);
+    basis["channel"] = Json(s.canonicalName);
+    basis["actorAclView"] = Json(aclView);
+    if (s.optionsRead) basis["pubAcl"] = Json(pubAcl);
+    return true;
+}
+
+/// Read SENDOPS authority from a separately pinned ChanServ, never using the
+/// native operator override. The basis excludes INFO timestamps and ACL rows.
+package void readAthemeMemoChannel(ServicesTransaction txn, string channel, void delegate(bool eligible, Json basis) done) {
+    if (!channel.startsWith("#")) { txn.complete(ServiceStatus.unavailable, "channel_type_unsupported"); return; }
+    txn.resolveService(ServiceId.chanServ, (bool ok, string reason, ServicesEndpoint ep) {
+        if (!ok) { txn.complete(ServiceStatus.unavailable, reason); return; }
+        if (!isAthemeVersion(ep.version_)) { txn.complete(ServiceStatus.unavailable, "adapter_unavailable"); return; }
+        const generation = txn.capabilityGeneration();
+        ServiceFrameSpec spec;
+        spec.bodies = ["INFO " ~ channel, "STATUS " ~ channel];
+        txn.frameOn(ServiceId.chanServ, spec, (ServiceFrame f) {
+            if (!frameComplete(f)) {
+                txn.complete(f.outcome == ServiceFrameOutcome.unavailable ? ServiceStatus.unavailable : ServiceStatus.unconfirmed,
+                    f.reason.length ? f.reason : "frame_incomplete");
+                return;
+            }
+            Channel s;
+            s.name = channel;
+            auto c = Cursor(servicePlainLines(f));
+            Same same = (a, b) => txn.sameNick(a, b);
+            string extra;
+            if (f.target != ep.target || generation != txn.capabilityGeneration()
+                    || !parseParts(c, Part.info | Part.status, same, s) || c.next(extra)) {
+                txn.complete(ServiceStatus.unconfirmed, "unrecognised_reply");
+                return;
+            }
+            if (s.refusal == "module_unavailable" || s.statusRefusal == "module_unavailable") {
+                txn.complete(ServiceStatus.unavailable, "module_unavailable");
+                return;
+            }
+            if (s.refusal == "channel_closed" || s.refusal == "denied") {
+                done(false, Json.undefined);
+                return;
+            }
+            if ((!s.registered && s.infoRead && s.statusRefusal == "channel_unregistered")
+                    || (s.registered && s.statusRead && !hasAclView(s) && s.optionsRead && !hasInfoFlag(s, "PUBACL"))) {
+                done(false, Json.undefined);
+                return;
+            }
+            Json basis;
+            if (!memoChannelBasis(s, basis)) {
+                txn.complete(ServiceStatus.unconfirmed, "unrecognised_reply");
+                return;
+            }
+            basis["channelRevision"] = Json(servicesRevisionFor(ep, txn.actor, txn.epoch, basis));
+            done(true, basis);
+        });
+    });
 }
 
 private bool isAccountName(string mask) {
@@ -882,6 +1090,17 @@ private Json infoCaps(Job job, const ref Channel s) {
     putCap(caps, ServiceAction.channelTopicSet, flagCap(job.identified, job.offered("TOPIC"), s, bit('t')));
     putCap(caps, ServiceAction.channelTopicLock, flagCap(job.identified, job.offered("SET TOPICLOCK"), s, bit('s')));
     putCap(caps, ServiceAction.channelKeepTopic, flagCap(job.identified, job.offered("SET KEEPTOPIC"), s, bit('s')));
+    if (s.help.asked) {
+        putCap(caps, ServiceAction.channelSync, recoveryCap(job, s, "SYNC"));
+        auto recover = recoveryCap(job, s, "RECOVER").json;
+        recover["effects"] = Json([Json("stripOtherPrefixes"), Json("changeLiveModes"),
+            Json("removeMatchingBans"), Json("addBanException"), Json("inviteActor")]);
+        caps["channelRecover"] = recover;
+        putCap(caps, ServiceAction.channelBanSearch, banSearchCap(s.help.command("BANSEARCH")));
+    }
+    const clone = Cap("unsupported", CLONE_UNSUPPORTED);
+    putCap(caps, ServiceAction.channelClonePreview, clone);
+    putCap(caps, ServiceAction.channelClone, clone);
     return caps;
 }
 
@@ -932,12 +1151,512 @@ private abstract class AthemeOperation : ServicesOperation {
     abstract void start(Job job);
 }
 
+private enum CHANNEL_CONTROL_READ = Part.info | Part.status | Part.currentCommands;
+
 private final class InfoOperation : AthemeOperation {
     override void start(Job job) {
-        job.read(Channel.init, Part.info | Part.status | Part.commands, (Channel s) {
+        job.read(Channel.init, CHANNEL_CONTROL_READ, (Channel s) {
             auto view = channelView(s);
             job.txn.complete(ServiceStatus.confirmed, "", view, servicesRevision(job.txn, view), infoCaps(job, s));
         });
+    }
+}
+
+// ── Channel options, sync and clone ──────────────────────────────────────
+
+/// Empty means the native state cannot be proved. In particular, an enabled
+/// flood policy's absent metadata means default only if INFO could show it.
+private string optionValue(const ref Channel s, size_t index) {
+    if (!s.optionsRead) return "";
+    const enabled = s.options[index];
+    const name = SETTINGS[index].nativeName;
+    if (name == "VERBOSE" && s.verboseOps) return enabled ? "" : "ops";
+    if (name == "ANTIFLOOD") {
+        if (s.floodModeSeen) return enabled ? s.floodMode : "";
+        if (enabled && (!s.floodModeAbsentKnown || (hasInfoFlag(s, "PRIVATE") && !hasAclView(s))))
+            return "";
+    }
+    return enabled ? "on" : "off";
+}
+
+private string optionWire(string name, string value) {
+    if (value == "on") return "ON";
+    if (value == "off") return "OFF";
+    if (name == "VERBOSE" && value == "ops") return "OPS";
+    if (name == "ANTIFLOOD")
+        foreach (mode; FLOOD_MODES) if (mode.value == value) return mode.wire;
+    return "";
+}
+
+private Json optionsView(const ref Channel s) {
+    auto options = Json.emptyObject;
+    foreach (i, setting; SETTINGS) {
+        if (s.help.setting(setting.nativeName) != Offered.yes) continue;
+        const value = optionValue(s, i);
+        if (value.length) options[setting.option] = Json(value);
+    }
+    return Json(["kind": Json("channelOptions"), "provider": Json("atheme"), "channel": Json(s.name),
+        "registered": Json(s.registered), "options": options]);
+}
+
+private Cap optionsCap(Job job, const ref Channel s) {
+    if (!s.help.settingsRead) return verifiedFlagCap(job.identified, Offered.unknown, s, bit('s'));
+    foreach (setting; SETTINGS)
+        if (s.help.setting(setting.nativeName) == Offered.yes)
+            return verifiedFlagCap(job.identified, Offered.yes, s, bit('s'));
+    return Cap("unsupported", "option_unavailable");
+}
+
+private Json optionsCaps(Job job, const ref Channel s) {
+    auto caps = Json.emptyObject;
+    putCap(caps, ServiceAction.channelOptionList, Cap("allowed"));
+    putCap(caps, ServiceAction.channelOptionSet, optionsCap(job, s));
+    return caps;
+}
+
+private Ack optionAck(const string[] lines, string setting, string wire, string channel, Same same) {
+    const enabled = wire != "OFF";
+    const prefix = "The " ~ (wire == "OPS" ? "VERBOSE_OPS" : setting) ~ " flag ";
+    if (setting == "ANTIFLOOD") {
+        const success = wire == "OFF" ? "Flood protection turned off for %s."
+            : "Flood protection turned on for %s with " ~ (wire == "ON" ? "default settings." : wire ~ " action.");
+        return channelAck(lines, [Rule(success), Rule(prefix ~ "is already set for channel %s.", "unchanged")],
+            channel, same);
+    }
+    // PRIVATE's native reply does not include the word "channel".
+    const subject = setting == "PRIVATE" ? " for %s." : " for channel %s.";
+    const rules = [
+        Rule(prefix ~ (enabled ? "has been set" : "has been removed") ~ subject),
+        Rule(prefix ~ (enabled ? "is already set" : "is not set") ~ subject, "unchanged"),
+    ];
+    return channelAck(lines, rules, channel, same);
+}
+
+private final class OptionsOperation : AthemeOperation {
+    private bool changing;
+
+    this(bool changing) { this.changing = changing; }
+
+    override void start(Job job) {
+        job.read(Channel.init, CHANNEL_CONTROL_READ, (Channel s) {
+            if (!s.registered) { job.reject("channel_unregistered"); return; }
+            if (!s.help.settingsRead) { job.txn.complete(ServiceStatus.unavailable, "help_unavailable"); return; }
+            if (!s.optionsRead) { job.txn.complete(ServiceStatus.unconfirmed, "unrecognised_reply"); return; }
+            auto view = optionsView(s);
+            const revision = servicesRevision(job.txn, view);
+            auto caps = optionsCaps(job, s);
+            if (!changing) { job.txn.complete(ServiceStatus.confirmed, "", view, revision, caps); return; }
+            if (!requireServicesRevision(job.txn, revision, view, caps)) return;
+            const option = serviceParam(job.txn, "option");
+            const value = serviceParam(job.txn, "value");
+            foreach (i, setting; SETTINGS) {
+                if (setting.option != option) continue;
+                const cap = verifiedFlagCap(job.identified, s.help.setting(setting.nativeName), s, bit('s'));
+                if (!job.permitted(cap)) return;
+                const wire = optionWire(setting.nativeName, value);
+                if (!wire.length) { job.reject("invalid_parameter"); return; }
+                // AKILL requires a network privilege. This is not a staff action.
+                if (wire == "AKILL") { job.reject("operator_privilege_required"); return; }
+                // The stock ANTIFLOOD module accepts QUIET even when it has no
+                // chanserv/quiet implementation to enforce it.
+                if (wire == "QUIET" && s.help.command("QUIET") != Offered.yes) {
+                    job.txn.complete(ServiceStatus.unavailable, "option_unavailable");
+                    return;
+                }
+                const before = optionValue(s, i);
+                if (!before.length) { job.txn.complete(ServiceStatus.unconfirmed, "unrecognised_reply"); return; }
+                if (before == value) { job.reject("unchanged"); return; }
+                setOption(job, s, i, value, wire);
+                return;
+            }
+            job.txn.complete(ServiceStatus.unavailable, "option_unavailable");
+        });
+    }
+
+    private static void setOption(Job job, Channel s, size_t index, string value, string wire) {
+        const name = SETTINGS[index].nativeName;
+        job.write("SET " ~ job.channel ~ " " ~ name ~ " " ~ wire, ServiceFrameKind.ordinary, (ServiceFrame w) {
+            if (!frameComplete(w)) { job.incomplete(w, null); return; }
+            auto ack = optionAck(servicePlainLines(w), name, wire, job.channel, job.same);
+            const parts = ack.reason == "module_unavailable" ? CHANNEL_CONTROL_READ : Part.info | Part.status;
+            job.read(s, parts, (Channel now, ServiceFrame f) {
+                if (!frameComplete(f) || now.unrecognised || !now.optionsRead) {
+                    job.unread(ack, null);
+                    return;
+                }
+                auto view = optionsView(now);
+                job.finish(ack, now.registered && optionValue(now, index) == value, view,
+                    servicesRevision(job.txn, view), optionsCaps(job, now), null);
+            });
+        });
+    }
+}
+
+private immutable Rule[] SYNC_RULES = [
+    Rule("Sync complete for %s."),
+    Rule("%s is currently empty.", "channel_not_in_use"),
+];
+
+private final class SyncOperation : AthemeOperation {
+    override void start(Job job) {
+        job.read(Channel.init, CHANNEL_CONTROL_READ, (Channel s) {
+            auto view = channelView(s);
+            if (!requireServicesRevision(job.txn, servicesRevision(job.txn, view), view, infoCaps(job, s))) return;
+            if (!job.permitted(recoveryCap(job, s, "SYNC"))) return;
+            job.write("SYNC " ~ job.channel, ServiceFrameKind.ordinary, (ServiceFrame w) {
+                if (!frameComplete(w)) { job.incomplete(w, null); return; }
+                // Emitted after Atheme's sync pass, even if no prefixes needed changing.
+                auto ack = channelAck(servicePlainLines(w), SYNC_RULES, job.channel, job.same);
+                const parts = ack.reason == "module_unavailable" ? CHANNEL_CONTROL_READ : Part.info | Part.status;
+                job.read(s, parts, (Channel now, ServiceFrame f) {
+                    if (!frameComplete(f) || now.unrecognised || !now.infoRead) {
+                        job.unread(ack, null);
+                        return;
+                    }
+                    auto view = channelView(now);
+                    job.finish(ack, now.registered && !now.refusal.length, view,
+                        servicesRevision(job.txn, view), infoCaps(job, now), null);
+                });
+            });
+        });
+    }
+}
+
+/// Ask the verified peer for this command's own help. An optional operator
+/// form in the prose does not substitute for the supported self-only syntax.
+private Offered parseChannelCommandHelp(ref Cursor c, string nick, string command, Same same) {
+    if (takeRefusal(c, "", same) == "module_unavailable") return Offered.no;
+    string line;
+    string[] caps;
+    if (!c.next(line) || !says(line, "***** %s Help *****", caps) || !same(caps[0], nick)) return Offered.unknown;
+    bool heading, syntax, missing;
+    while (c.next(line)) {
+        if (line == "***** End of Help *****") {
+            string extra;
+            if (c.next(extra)) return Offered.unknown;
+            if (missing && !heading && !syntax) return Offered.no;
+            return !missing && heading && syntax ? Offered.yes : Offered.unknown;
+        }
+        if (line.startsWith("***** ")) return Offered.unknown;
+        if (line == "Invalid " ~ nick ~ " command.") missing = true;
+        if (line == "Help for " ~ command ~ ":") heading = true;
+        if (heading && line == "Syntax: " ~ command ~ " <#channel>") syntax = true;
+    }
+    return Offered.unknown;
+}
+
+private void readChannelCommandHelp(Job job, string command, void delegate(Offered) done) {
+    ServiceFrameSpec spec;
+    spec.bodies = ["HELP " ~ command];
+    job.txn.frame(spec, (ServiceFrame f) {
+        if (!frameComplete(f)) { job.incomplete(f, null); return; }
+        auto c = Cursor(servicePlainLines(f));
+        done(parseChannelCommandHelp(c, job.txn.endpoint.nick, command, job.same));
+    });
+}
+
+private Ack recoverAck(const(string)[] lines, string channel, string nick, Same same) {
+    auto c = Cursor(lines);
+    const refusal = takeRefusal(c, channel, same);
+    string line, extra;
+    if (refusal.length) return !c.next(extra) ? Ack(AckState.rejected, refusal) : Ack.init;
+    if (!c.next(line) || c.next(extra)) return Ack.init;
+    string[] caps;
+    if (says(line, "%s is currently empty.", caps) && same(caps[0], channel))
+        return Ack(AckState.rejected, "channel_not_in_use");
+    if (says(line, "Recover complete for %s, ban exception %s added.", caps)) {
+        if (!same(caps[0], channel)) return Ack.init;
+        const mask = caps[1];
+        const bang = mask.indexOf('!');
+        const at = mask.indexOf('@');
+        if (bang <= 0 || at <= bang + 1 || at + 1 >= mask.length || !same(mask[0 .. bang], nick))
+            return Ack.init;
+    } else if (!says(line, "Recover complete for %s.", caps) || !same(caps[0], channel)) return Ack.init;
+    return Ack(AckState.accepted);
+}
+
+private final class RecoverOperation : AthemeOperation {
+    override void start(Job job) {
+        job.read(Channel.init, CHANNEL_CONTROL_READ, (Channel s) {
+            auto view = channelView(s);
+            const revision = servicesRevision(job.txn, view);
+            auto caps = infoCaps(job, s);
+            if (!requireServicesRevision(job.txn, revision, view, caps)) return;
+            if (!job.permitted(recoveryCap(job, s, "RECOVER"))) return;
+            readChannelCommandHelp(job, "RECOVER", (Offered offered) {
+                if (!job.permitted(verifiedFlagCap(job.identified, offered, s, bit('R')))) return;
+                // RECOVER is a last resort: it can strip other members' prefixes,
+                // change live modes and bans, and invite the requesting user.
+                const nick = job.txn.ownNick();
+                job.write("RECOVER " ~ job.channel, ServiceFrameKind.ordinary, (ServiceFrame w) {
+                    if (!frameComplete(w)) { job.incomplete(w, null); return; }
+                    // Stock completion is emitted after the recovery pass. No
+                    // INFO read proves those live effects; never surface its mask.
+                    auto ack = recoverAck(servicePlainLines(w), job.channel, nick, job.same);
+                    if (ack.state == AckState.none) { job.unread(ack, null); return; }
+                    if (ack.state == AckState.accepted) view["recovered"] = Json(true);
+                    job.finish(ack, ack.state == AckState.accepted, view, revision, caps, null);
+                });
+            });
+        });
+    }
+}
+
+/// The matching masks are deliberately discarded. Counts are proved by the
+/// complete series, and a non-empty series must name this channel and self.
+private bool parseBanMatches(ref Cursor c, string channel, string nick, Same same,
+        string title, string noun, out uint count) {
+    string line;
+    string[] caps;
+    if (c.peek(line) && says(line, title ~ " matching %s in %s:", caps)) {
+        if (!same(caps[0], nick) || !same(caps[1], channel)) return false;
+        c.next(line);
+        while (c.peek(line) && line.startsWith("- ") && line.length > 2) {
+            c.next(line);
+            ++count;
+        }
+        if (!count) return false;
+    }
+    return c.next(line) && line == count.to!string ~ " " ~ noun ~ (count == 1 ? " found." : "s found.");
+}
+
+private bool parseBanSearch(ref Cursor c, string channel, string nick, Same same, bool replyCorrelated, out Json result) {
+    uint bans, quiets;
+    if (!parseBanMatches(c, channel, nick, same, "Bans", "ban", bans)) return false;
+    string line;
+    const hasQuiets = c.peek(line)
+        && (line.startsWith("Quiets matching ") || line == "0 quiets found.");
+    if (hasQuiets && !parseBanMatches(c, channel, nick, same, "Quiets", "quiet", quiets)) return false;
+
+    bool identify, invite, key, moderated, full;
+    while (c.next(line)) {
+        string[] caps;
+        if (says(line, "%s is blocking unidentified users from joining, and %s is not identified.", caps)
+                && same(caps[0], channel) && same(caps[1], nick) && !identify) identify = true;
+        else if (says(line, "%s is invite-only.", caps) && same(caps[0], channel) && !invite) invite = true;
+        else if (says(line, "%s has a channel join key.", caps) && same(caps[0], channel) && !key) key = true;
+        else if (((says(line, "%s is moderated and %s has no channel privileges.", caps)
+                    && same(caps[0], channel) && same(caps[1], nick))
+                || (says(line, "%s is moderated.", caps) && same(caps[0], channel))) && !moderated) moderated = true;
+        else if (says(line, "%s is full.", caps) && same(caps[0], channel) && !full) full = true;
+        else return false;
+    }
+
+    // Atheme's bare zero-count replies contain no channel or actor. A fence
+    // orders those lines but does not identify the command they answered.
+    if (!replyCorrelated && !(bans || quiets || identify || invite || key || moderated || full)) return false;
+    result = Json(["kind": Json("channelBanSearch"), "provider": Json("atheme"), "channel": Json(channel),
+        "banCount": Json(bans), "requiresIdentification": Json(identify), "inviteOnly": Json(invite),
+        "hasKey": Json(key), "moderated": Json(moderated), "full": Json(full)]);
+    if (hasQuiets) result["quietCount"] = Json(quiets);
+    return true;
+}
+
+private final class BanSearchOperation : AthemeOperation {
+    override void start(Job job) {
+        readChannelCommandHelp(job, "BANSEARCH", (Offered offered) {
+            if (!job.permitted(banSearchCap(offered))) return;
+            const nick = job.txn.ownNick();
+            if (!nick.length) { job.reject("identity_unavailable"); return; }
+            ServiceFrameSpec spec;
+            spec.bodies = ["BANSEARCH " ~ job.channel]; // No nick: never use user:auspex.
+            job.txn.frame(spec, (ServiceFrame f) {
+                if (!frameComplete(f)) { job.incomplete(f, null); return; }
+                if (!job.same(nick, job.txn.ownNick()) || job.generation != job.txn.capabilityGeneration()) {
+                    job.txn.complete(ServiceStatus.unconfirmed, "authority_changed");
+                    return;
+                }
+                auto c = Cursor(servicePlainLines(f));
+                string line;
+                auto refusal = takeRefusal(c, job.channel, job.same);
+                string[] caps;
+                if (!refusal.length && c.peek(line)
+                        && says(line, "%s is currently empty.", caps) && job.same(caps[0], job.channel)) {
+                    c.next(line);
+                    refusal = "channel_not_in_use";
+                }
+                if (refusal.length) {
+                    if (c.next(line)) job.txn.complete(ServiceStatus.unconfirmed, "unrecognised_reply");
+                    else job.txn.complete(refusal == "module_unavailable" ? ServiceStatus.unavailable : ServiceStatus.rejected,
+                        refusal);
+                    return;
+                }
+                Json view;
+                // Learning our command's msgid is not enough: these replies
+                // must actually have been attributed to it.
+                const correlated = f.replyCorrelated && f.lines.all!(l => l.attribution == ServiceReplyAttribution.reply);
+                if (!parseBanSearch(c, job.channel, nick, job.same, correlated, view)) {
+                    job.txn.complete(ServiceStatus.unconfirmed, "unrecognised_reply");
+                    return;
+                }
+                job.txn.complete(ServiceStatus.confirmed, "", view);
+            });
+        });
+    }
+}
+
+private final class CloneUnsupportedOperation : AthemeOperation {
+    override void start(Job job) {
+        // Stock CLONE takes no section: it replaces ACL entries (including
+        // AKICKs), copies metadata and replaces channel flags in one command.
+        job.txn.complete(ServiceStatus.unavailable, CLONE_UNSUPPORTED);
+    }
+}
+
+@("Atheme INFO options use the matching stock SET listing, not flags or similarly named commands")
+unittest {
+    Same same = (a, b) => icmp(a, b) == 0;
+    auto c = Cursor(["Information on #room:", "Founder    : alice", "Flags      : SECURE PRIVATE",
+        "*** End of Info ***", "***** ChanServ Help *****", "The following commands are available:",
+        "  INFO            Displays information on registrations.", "  SET             Sets control flags.",
+        "  NOSYNC          A different command.", "***** End of Help *****", "***** ChanServ Help *****",
+        "Help for SET:", "The following subcommands are available:", "  PRIVATE         Hides channel information.",
+        "  RESTRICTED      Restricts access to a channel.", "  SECUREFOUNDER   A different setting.",
+        "***** End of Help *****"]);
+    Channel s;
+    s.name = "#room";
+    assert(parseInfo(c, same, s) && s.optionsRead);
+    s.help = readChannelHelp(c, "ChanServ", same);
+    const options = optionsView(s)["options"];
+    assert(options["privateChannel"].get!string == "on");
+    assert(options["restricted"].get!string == "off");
+    assert(options["secureOps"].type == Json.Type.undefined);
+    assert(s.help.command("SYNC") == Offered.no);
+}
+
+@("Atheme INFO distinguishes native multivalued SET options and does not guess a hidden enforcement method")
+unittest {
+    Same same = (a, b) => icmp(a, b) == 0;
+    Json options(string flags, string antiFlood, string status) {
+        Channel s;
+        s.name = "#room";
+        auto c = Cursor(["Information on #room:", "Registered : Jan 01 2026 (1 day ago)",
+            "Flags      : " ~ flags, antiFlood, "*** End of Info ***", status]);
+        assert(parseParts(c, Part.info | Part.status, same, s));
+        s.help.settingsRead = true;
+        s.help.settings = ["GUARD", "PUBACL", "VERBOSE", "ANTIFLOOD"];
+        return optionsView(s)["options"];
+    }
+    enum noAccess = "You have no special access to #room.";
+    auto j = options("GUARD PUBACL VERBOSE_OPS ANTIFLOOD", "AntiFlood  : KICKBAN", noAccess);
+    assert(j["guard"].get!string == "on" && j["pubAcl"].get!string == "on");
+    assert(j["verbose"].get!string == "ops" && j["antiflood"].get!string == "kickBan");
+    j = options("VERBOSE ANTIFLOOD", "AntiFlood  : AKILL", noAccess);
+    assert(j["verbose"].get!string == "on" && j["antiflood"].get!string == "aKill");
+    assert(options("PRIVATE ANTIFLOOD", "", noAccess)["antiflood"].type == Json.Type.undefined);
+    assert(options("PRIVATE ANTIFLOOD", "", "You have access flags +A on #room.")["antiflood"].get!string == "on");
+    assert(options("ANTIFLOOD", "AntiFlood  : UNRECOGNIZED", noAccess)["antiflood"].type == Json.Type.undefined);
+    assert(options("VERBOSE VERBOSE_OPS", "", noAccess)["verbose"].type == Json.Type.undefined);
+    assert(options("PUBACL", "", noAccess)["antiflood"].get!string == "off");
+}
+
+@("Atheme SENDOPS basis names the canonical channel and founder and requires ordinary ACL access")
+unittest {
+    Same same = (a, b) => icmp(a, b) == 0;
+    bool eligible(string flags, string status, string age, out Json basis) {
+        Channel s;
+        s.name = "#room";
+        auto c = Cursor(["Information on #ROOM:", "Founder    : alice", "Registered : " ~ age,
+            "Flags      : " ~ flags, "*** End of Info ***", status]);
+        return parseParts(c, Part.info | Part.status, same, s) && memoChannelBasis(s, basis);
+    }
+    Json pubAcl, sameBasis, privateAcl, denied;
+    enum noAccess = "You have no special access to #ROOM.";
+    assert(eligible("PRIVATE PUBACL", noAccess, "1 day ago", pubAcl));
+    assert(eligible("PRIVATE PUBACL", noAccess, "2 days ago", sameBasis) && pubAcl == sameBasis);
+    assert(pubAcl["channel"].get!string == "#ROOM" && pubAcl["founder"].get!string == "alice");
+    assert(eligible("PRIVATE", "You have access flags +A on #ROOM.", "1 day ago", privateAcl));
+    assert(privateAcl != pubAcl);
+    assert(!eligible("PRIVATE", "You have access flags +a on #ROOM.", "1 day ago", denied));
+    assert(!eligible("PUBACL", "You have access flags +A on #other.", "1 day ago", denied));
+}
+
+@("Atheme does not infer an OFF setting or live authority from an unrecognized reply")
+unittest {
+    Same same = (a, b) => icmp(a, b) == 0;
+    foreach (flagsRow; ["", "Opzioni    : PRIVATE", "Flags      : private"]) {
+        auto c = Cursor(["Information on #room:", "Registered : Jan 01 2026 (1 day ago)", flagsRow,
+            "*** End of Info ***"]);
+        Channel s;
+        s.name = "#room";
+        assert(parseInfo(c, same, s));
+        assert(s.optionsRead == (flagsRow == ""));
+        assert(!verifiedFlagCap(true, Offered.yes, s, bit('s')).requestable);
+        s.statusRead = true;
+        s.mine = bit('s');
+        assert(!verifiedFlagCap(true, Offered.yes, s, bit('R')).requestable);
+    }
+    auto help = Cursor(["***** ChanServ Help *****", "The following commands are available:",
+        "  SET             Sets control flags.", "  SYNC            Syncs channel status.",
+        "***** End of Help *****", "***** ChanServ Help *****",
+        "The following subcommands are available:", "  PRIVATE         Hides channel information."]);
+    const proved = readChannelHelp(help, "ChanServ", same);
+    assert(proved.command("SYNC") == Offered.yes && proved.setting("PRIVATE") == Offered.unknown);
+}
+
+@("Atheme option and sync acknowledgements bind the requested value and channel")
+unittest {
+    Same same = (a, b) => icmp(a, b) == 0;
+    assert(optionAck(["The PRIVATE flag has been set for #ROOM."],
+        "PRIVATE", "ON", "#room", same).state == AckState.accepted);
+    assert(optionAck(["The PRIVATE flag has been set for channel #room."],
+        "PRIVATE", "ON", "#room", same).state == AckState.none);
+    assert(optionAck(["The RESTRICTED flag has been set for channel #room."],
+        "RESTRICTED", "OFF", "#room", same).state == AckState.none);
+    assert(channelAck(["Sync complete for #wrong."], SYNC_RULES, "#room", same).state == AckState.none);
+    assert(channelAck(["#room is currently empty."], SYNC_RULES, "#room", same).reason == "channel_not_in_use");
+    assert(optionAck(["The VERBOSE_OPS flag has been set for channel #room."],
+        "VERBOSE", "OPS", "#room", same).state == AckState.accepted);
+    assert(optionAck(["The VERBOSE flag has been set for channel #room."],
+        "VERBOSE", "OPS", "#room", same).state == AckState.none);
+    assert(optionAck(["Flood protection turned on for #ROOM with QUIET action."],
+        "ANTIFLOOD", "QUIET", "#room", same).state == AckState.accepted);
+    assert(optionAck(["Flood protection turned on for #room with KICKBAN action."],
+        "ANTIFLOOD", "QUIET", "#room", same).state == AckState.none);
+    const receipt = recoverAck(["Recover complete for #ROOM, ban exception alice!a@hidden added."],
+        "#room", "Alice", same);
+    assert(receipt.state == AckState.accepted && receipt.caps.length == 0);
+    assert(recoverAck(["Recover complete for #ROOM, ban exception alice!a@hidden added."],
+        "#room", "bob", same).state == AckState.none);
+    assert(recoverAck(["Recover complete for #other."], "#room", "Alice", same).state == AckState.none);
+    assert(recoverAck([], "#room", "Alice", same).state == AckState.none);
+}
+
+@("Atheme BANSEARCH accepts only native self syntax and bounded results for this actor and channel")
+unittest {
+    Same same = (a, b) => icmp(a, b) == 0;
+    foreach (syntax; ["<#channel>", "<#channel> <target>"]) {
+        auto c = Cursor(["***** ChanServ Help *****", "Help for BANSEARCH:", "Syntax: BANSEARCH " ~ syntax,
+            "***** End of Help *****"]);
+        assert(parseChannelCommandHelp(c, "ChanServ", "BANSEARCH", same)
+            == (syntax == "<#channel>" ? Offered.yes : Offered.unknown));
+    }
+    auto missing = Cursor(["***** ChanServ Help *****", "Invalid ChanServ command.",
+        "Use /msg ChanServ HELP for a ChanServ command listing.", "***** End of Help *****"]);
+    assert(parseChannelCommandHelp(missing, "ChanServ", "BANSEARCH", same) == Offered.no);
+
+    foreach (header; ["Bans matching ALICE in #ROOM:", "Bans matching bob in #room:", "Bans matching alice in #other:"]) {
+        auto c = Cursor([header, "- *!*@hidden", "1 ban found.", "0 quiets found.", "#room has a channel join key."]);
+        Json view;
+        assert(parseBanSearch(c, "#room", "alice", same, false, view) == (header == "Bans matching ALICE in #ROOM:"));
+        if (view.type == Json.Type.object) {
+            assert(view["banCount"].get!long == 1 && view["hasKey"].get!bool);
+            assert(!view.toString.canFind("hidden"));
+        }
+    }
+    Json result;
+    auto wrongCount = Cursor(["Bans matching alice in #room:", "- *!*@hidden", "2 bans found."]);
+    assert(!parseBanSearch(wrongCount, "#room", "alice", same, false, result));
+    auto wrongChannel = Cursor(["0 bans found.", "#other is invite-only."]);
+    assert(!parseBanSearch(wrongChannel, "#room", "alice", same, true, result));
+    auto noQuietsOnInsp = Cursor(["0 bans found.", "#room is moderated."]);
+    assert(parseBanSearch(noQuietsOnInsp, "#room", "alice", same, false, result));
+    assert(result["quietCount"].type == Json.Type.undefined);
+    foreach (lines; [["0 bans found."], ["0 bans found.", "0 quiets found."]]) {
+        auto unbound = Cursor(lines);
+        assert(!parseBanSearch(unbound, "#room", "alice", same, false, result));
+        auto correlated = Cursor(lines);
+        assert(parseBanSearch(correlated, "#room", "alice", same, true, result));
     }
 }
 
@@ -1080,14 +1799,74 @@ private final class TopicOperation : AthemeOperation {
 
 // ── Access list ───────────────────────────────────────────────────────────
 
+/// WHY can describe private masks and ban reasons. Project only proven
+/// group origins of the actor, and never use a WHY answer as write authority.
+private string[] whyGroups(const string[] lines, const ref Channel s, string nick, Same same) {
+    string[] groups;
+    foreach (line; lines) {
+        string[] caps;
+        if (!says(line, "%s has flags %s in %s because they are a member of %s.", caps)) continue;
+        if (!same(caps[0], nick) || !same(caps[2], s.name)) return null;
+        Flags flags;
+        if (!parseFlags(caps[1], flags) || (flags & ~s.mine) != 0) continue;
+        try groupIdentifier(caps[3]);
+        catch (Exception) continue;
+        foreach (ref row; s.rows)
+            if (!row.banOnly && row.flags == flags && same(row.mask, caps[3])
+                    && !groups.any!(g => same(g, row.mask))) groups ~= row.mask;
+    }
+    return groups;
+}
+
 private final class AccessListOperation : AthemeOperation {
     override void start(Job job) {
         job.read(Channel.init, Part.info | Part.status | Part.flags | Part.commands | Part.roles, (Channel s) {
             const read = !s.registered || s.listRead;
-            job.txn.complete(read ? ServiceStatus.confirmed : ServiceStatus.unconfirmed, read ? "" : s.listRefusal,
-                accessView(job, s), accessRevision(job, s), accessCaps(job, s));
+            auto view = accessView(job, s);
+            const nick = job.txn.ownNick();
+            if (!s.listRead || !s.statusRead || !nick.length || !job.identified()
+                    || job.offered("WHY") != Offered.yes || !s.rows.any!(r => r.mask.startsWith("!"))) {
+                job.txn.complete(read ? ServiceStatus.confirmed : ServiceStatus.unconfirmed, read ? "" : s.listRefusal,
+                    view, accessRevision(job, s), accessCaps(job, s));
+                return;
+            }
+            const body = "WHY " ~ job.channel;
+            if (!job.txn.fits(body)) {
+                job.txn.complete(ServiceStatus.confirmed, "", view, accessRevision(job, s), accessCaps(job, s));
+                return;
+            }
+            ServiceFrameSpec spec;
+            spec.bodies = [body];
+            job.txn.frame(spec, (ServiceFrame f) {
+                if (!frameComplete(f)) return job.incomplete(f, null);
+                if (job.generation != job.txn.capabilityGeneration() || !job.same(nick, job.txn.ownNick())) {
+                    job.txn.complete(ServiceStatus.stale, "authority_changed");
+                    return;
+                }
+                auto groups = whyGroups(servicePlainLines(f), s, nick, job.same);
+                if (groups.length) {
+                    auto origins = Json.emptyArray;
+                    foreach (name; groups) origins ~= Json(name);
+                    view["actorGroups"] = origins;
+                }
+                job.txn.complete(ServiceStatus.confirmed, "", view, accessRevision(job, s), accessCaps(job, s));
+            });
         });
     }
+}
+
+@("Atheme WHY emits only corroborated group origins of this actor and channel")
+unittest {
+    bool same(string a, string b) { return icmp(a, b) == 0; }
+    Channel s;
+    s.name = "#project";
+    s.mine = bit('v') | bit('A');
+    s.rows = [AccessRow(1, "!team", bit('v'))];
+    enum grant = "ALICE has flags +v in #project because they are a member of !TEAM.";
+    assert(whyGroups([grant, "Ban reason: hidden", "alice has flags +A in #project because they match the mask *!*@host."],
+        s, "alice", &same) == ["!team"]);
+    assert(!whyGroups([grant, "alice has flags +v in #other because they are a member of !team."], s, "alice", &same).length);
+    assert(!whyGroups(["alice has flags +v in #project because they are a member of !other."], s, "alice", &same).length);
 }
 
 private immutable Rule[] FLAGS_RULES = [
@@ -1529,17 +2308,26 @@ private final class AkickChangeOperation : AthemeOperation {
 /// Adds the Atheme adapter of every channel* action. Each answers only for an
 /// Atheme ChanServ, so Anope networks keep theirs.
 void registerAthemeChannelOperations() {
-    registerServicesOperation(ServiceAction.channelInfo, new InfoOperation);
-    registerServicesOperation(ServiceAction.channelRegister, new RegisterOperation);
-    registerServicesOperation(ServiceAction.channelAccessList, new AccessListOperation);
-    registerServicesOperation(ServiceAction.channelAccessSet, new AccessChangeOperation(false));
-    registerServicesOperation(ServiceAction.channelAccessRemove, new AccessChangeOperation(true));
-    registerServicesOperation(ServiceAction.channelTopicSet, new TopicOperation);
-    registerServicesOperation(ServiceAction.channelTopicLock, new ToggleOperation(true));
-    registerServicesOperation(ServiceAction.channelKeepTopic, new ToggleOperation(false));
-    registerServicesOperation(ServiceAction.channelModeLockList, new LockListOperation);
-    registerServicesOperation(ServiceAction.channelModeLockChange, new LockChangeOperation);
-    registerServicesOperation(ServiceAction.channelAkickList, new AkickListOperation);
-    registerServicesOperation(ServiceAction.channelAkickAdd, new AkickChangeOperation(true));
-    registerServicesOperation(ServiceAction.channelAkickRemove, new AkickChangeOperation(false));
+    enum provider = ServicesProvider.atheme;
+    registerServicesOperation(provider, ServiceAction.channelInfo, new InfoOperation);
+    registerServicesOperation(provider, ServiceAction.channelRegister, new RegisterOperation);
+    registerServicesOperation(provider, ServiceAction.channelAccessList, new AccessListOperation);
+    registerServicesOperation(provider, ServiceAction.channelAccessSet, new AccessChangeOperation(false));
+    registerServicesOperation(provider, ServiceAction.channelAccessRemove, new AccessChangeOperation(true));
+    registerServicesOperation(provider, ServiceAction.channelTopicSet, new TopicOperation);
+    registerServicesOperation(provider, ServiceAction.channelTopicLock, new ToggleOperation(true));
+    registerServicesOperation(provider, ServiceAction.channelKeepTopic, new ToggleOperation(false));
+    registerServicesOperation(provider, ServiceAction.channelModeLockList, new LockListOperation);
+    registerServicesOperation(provider, ServiceAction.channelModeLockChange, new LockChangeOperation);
+    registerServicesOperation(provider, ServiceAction.channelAkickList, new AkickListOperation);
+    registerServicesOperation(provider, ServiceAction.channelAkickAdd, new AkickChangeOperation(true));
+    registerServicesOperation(provider, ServiceAction.channelAkickRemove, new AkickChangeOperation(false));
+    registerServicesOperation(provider, ServiceAction.channelOptionList, new OptionsOperation(false));
+    registerServicesOperation(provider, ServiceAction.channelOptionSet, new OptionsOperation(true));
+    registerServicesOperation(provider, ServiceAction.channelSync, new SyncOperation);
+    registerServicesOperation(provider, ServiceAction.channelRecover, new RecoverOperation);
+    registerServicesOperation(provider, ServiceAction.channelBanSearch, new BanSearchOperation);
+    auto clone = new CloneUnsupportedOperation;
+    registerServicesOperation(provider, ServiceAction.channelClonePreview, clone);
+    registerServicesOperation(provider, ServiceAction.channelClone, clone);
 }

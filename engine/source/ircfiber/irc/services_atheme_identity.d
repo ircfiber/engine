@@ -18,68 +18,46 @@ module ircfiber.irc.services_atheme_identity;
 
 import std.algorithm : canFind, endsWith, map, sort, startsWith;
 import std.array : array, split;
-import std.ascii : isDigit, isHexDigit, isUpper;
+import std.ascii : isAlphaNum, isDigit, isHexDigit, isUpper;
 import std.conv : to;
-import std.string : indexOf, stripLeft, toLower;
+import std.string : indexOf, stripLeft, stripRight, toLower;
 import std.uni : icmp;
 
 import vibe.data.json : Json;
 
 import ircfiber.irc.services;
+import ircfiber.irc.services_atheme : athemeCount, registerAtheme;
 import ircfiber.irc.services_grammar : ServicesFamily, servicesFamily;
-import ircfiber.irc.services_identity : legacyAuthTerminal, resolveTargetAccount;
+import ircfiber.irc.services_identity : absoluteServiceTime, absoluteTimeShape, legacyAuthTerminal, resolveTargetAccount;
 import ircfiber.irc.services_operation : HelpEvidence, frameComplete, putServiceCapability,
     requireServicesRevision, serviceParam, servicesRevision, verifyServicesTarget;
+import ircfiber.services.config : isValidServiceNick;
 import ircfiber.services.protocol : ServiceAction, ServiceStatus;
 
 // ── Registration ───────────────────────────────────────────────────────────
 
-/// Installs the Atheme account adapters. Call after
-/// `registerIdentityServicesOperations`: this also replaces its classifier of
-/// manual sign-in replies with one that knows both packages.
+/// Installs the Atheme account adapters.
 void registerAthemeIdentityOperations() {
-    setLegacyAuthTerminalClassifier(&identityAuthTerminal);
-    void add(ServiceAction action, Runner runner) {
-        registerServicesOperation(action, new AthemeIdentityOperation(runner));
-    }
-    add(ServiceAction.accountInfo, &runInfo);
-    add(ServiceAction.accountIdentify, &runIdentify);
-    add(ServiceAction.accountRegister, &runRegister);
-    add(ServiceAction.accountConfirm, &runConfirm);
-    add(ServiceAction.accountGroups, &runGroups);
-    add(ServiceAction.accountGroup, &runGroup);
-    add(ServiceAction.accountRecover, &runRecover);
-    add(ServiceAction.accountPrivacy, &runPrivacy);
-    add(ServiceAction.accountSettings, &runSettings);
-    add(ServiceAction.accountSet, &runSet);
-    add(ServiceAction.accountConfirmEmail, &runConfirmEmail);
-    add(ServiceAction.accountUngroup, &runUngroup);
-    add(ServiceAction.accountDrop, &runDrop);
-    add(ServiceAction.accountLogout, &runLogout);
-    add(ServiceAction.accountCertList, &runCertList);
-    add(ServiceAction.accountCertDel, &runCertDel);
-    add(ServiceAction.accountAlist, &runListChans);
+    registerAtheme(ServiceAction.accountInfo, &runInfo);
+    registerAtheme(ServiceAction.accountIdentify, &runIdentify);
+    registerAtheme(ServiceAction.accountRegister, &runRegister);
+    registerAtheme(ServiceAction.accountConfirm, &runConfirm);
+    registerAtheme(ServiceAction.accountGroups, &runGroups);
+    registerAtheme(ServiceAction.accountGroup, &runGroup);
+    registerAtheme(ServiceAction.accountRecover, &runRecover);
+    registerAtheme(ServiceAction.accountPrivacy, &runPrivacy);
+    registerAtheme(ServiceAction.accountSettings, &runSettings);
+    registerAtheme(ServiceAction.accountSet, &runSet);
+    registerAtheme(ServiceAction.accountConfirmEmail, &runConfirmEmail);
+    registerAtheme(ServiceAction.accountUngroup, &runUngroup);
+    registerAtheme(ServiceAction.accountDrop, &runDrop);
+    registerAtheme(ServiceAction.accountLogout, &runLogout);
+    registerAtheme(ServiceAction.accountCertList, &runCertList);
+    registerAtheme(ServiceAction.accountCertDel, &runCertDel);
+    registerAtheme(ServiceAction.accountAlist, &runListChans);
     // Atheme keeps no auto-join list.
     foreach (action; [ServiceAction.accountAjoinList, ServiceAction.accountAjoinAdd, ServiceAction.accountAjoinDel])
-        add(action, &runUnsupported);
-}
-
-private alias Runner = void function(ServicesTransaction);
-
-private final class AthemeIdentityOperation : ServicesOperation {
-    private Runner runner;
-
-    this(Runner runner_) {
-        runner = runner_;
-    }
-
-    bool supports(const ref ServicesEndpoint endpoint) {
-        return servicesFamily(endpoint.version_) == ServicesFamily.atheme;
-    }
-
-    void run(ServicesTransaction txn) {
-        runner(txn);
-    }
+        registerAtheme(action, &runUnsupported);
 }
 
 private void runUnsupported(ServicesTransaction txn) {
@@ -335,7 +313,9 @@ private bool athemeAuthTerminal(string line) {
     return false;
 }
 
-private bool identityAuthTerminal(string versionText, string plainLine) {
+/// Manual-auth replies can arrive before VERSION. This classifier only
+/// drains an existing manual command; it never selects a command adapter.
+package bool identityAuthTerminal(string versionText, string plainLine) {
     final switch (servicesFamily(versionText)) {
         case ServicesFamily.atheme: return athemeAuthTerminal(plainLine);
         case ServicesFamily.anope20:
@@ -547,6 +527,60 @@ private void putRegistration(ref Json caps, ServiceAction action, HelpEvidence e
 
 // ── INFO ───────────────────────────────────────────────────────────────────
 
+/// The pinned SET PROPERTY help documents URL. Other metadata is user-defined;
+/// do not infer profile semantics from arbitrary keys or expose the table.
+private struct PublicWebsite {
+    bool found;
+    string url;
+
+    void observe(string value) {
+        url = found ? "" : websiteUrl(value);
+        found = true;
+    }
+}
+
+private string websiteUrl(string value) {
+    const scheme = value.startsWith("https://") ? 8 : value.startsWith("http://") ? 7 : 0;
+    if (!scheme || value.length <= scheme || value.length > 300
+            || !(isAlphaNum(value[scheme]) || value[scheme] == '[')
+            || value.canFind('@') || value.canFind("%40") || value.canFind('\\')) return "";
+    foreach (c; value) if (c <= ' ' || c == '\x7f') return "";
+    return value;
+}
+
+private bool advertisesTaxonomy(string line, string service, string requested, Same same) {
+    string[] caps;
+    if (!matchReply("%s custom metadata entry not shown; use /msg %s TAXONOMY %s to view it.", line, caps)
+            && !matchReply("%s custom metadata entries not shown; use /msg %s TAXONOMY %s to view them.", line, caps))
+        return false;
+    uint count;
+    return athemeCount(caps[0], count) && count > 0 && same(caps[1], service) && same(caps[2], requested);
+}
+
+private string taxonomyWebsite(const ref ServiceFrame f, string account, Same same) {
+    if (!frameComplete(f) || f.lines.length < 2) return "";
+    string[] caps;
+    if (!matchReply("Taxonomy for %s:", f.lines[0].plain, caps) || !same(caps[0], account)
+            || !matchReply("End of %s taxonomy.", f.lines[$ - 1].plain, caps) || !same(caps[0], account))
+        return "";
+
+    // TAXONOMY includes private:* for PRIV_USER_AUSPEX. Only the publicly
+    // documented URL property, in the native %-32s format, leaves this frame.
+    PublicWebsite website;
+    foreach (ref reply; f.lines[1 .. $ - 1]) {
+        const row = reply.plain;
+        const separator = row.indexOf(": ");
+        if (separator < 32) return ""; // Not a metadata row from this listing.
+        if (separator == 32 && icmp(row[0 .. 32].stripRight, "URL") == 0) website.observe(row[34 .. $]);
+    }
+    return website.url;
+}
+
+private string absoluteInfoTime(string value) {
+    const time = absoluteServiceTime(value);
+    return absoluteTimeShape(time) ? time : "";
+}
+
 private struct AccountInfo {
     /// The whole answer was read.
     bool ok;
@@ -564,15 +598,16 @@ private struct AccountInfo {
     string[] nicks;
     string email;
     string[] flags;
-    string channels;
     bool protect;
     bool unverified;
     string pendingEmail;
+    PublicWebsite website;
+    bool taxonomyOffered;
 
     bool flag(string name) const { return flags.canFind(name); }
 }
 
-private AccountInfo parseInfo(const ref ServiceFrame f, string requested, Same same) {
+private AccountInfo parseInfo(const ref ServiceFrame f, string requested, Same same, string service = "") {
     AccountInfo r;
     string[] caps;
     size_t at;
@@ -599,6 +634,7 @@ private AccountInfo parseInfo(const ref ServiceFrame f, string requested, Same s
     if (at == f.lines.length) return r;
     r.registered = true;
 
+    bool accountDateSeen;
     string value;
     bool row(string line, string name) {
         if (!line.startsWith(name)) return false;
@@ -613,22 +649,34 @@ private AccountInfo parseInfo(const ref ServiceFrame f, string requested, Same s
             r.ok = true;
             break;
         }
-        if (row(line, "Registered")) r.nickRegistered = value;
-        else if (row(line, "User reg.")) r.accountRegistered = value;
-        else if (row(line, "Last seen")) {
+        if (row(line, "Registered")) r.nickRegistered = absoluteInfoTime(value);
+        else if (row(line, "User reg.")) {
+            accountDateSeen = true;
+            r.accountRegistered = absoluteInfoTime(value);
+        } else if (row(line, "Last seen")) {
             if (value == "now") r.online = true;
-            // Operators get a second row about a private account.
-            else if (!value.startsWith("(hidden)")) r.lastSeen = value;
-        } else if (row(line, "Logins from")) r.own = true;
+            else {
+                // The coarse private value and the operator-only second row
+                // are non-dates. "User seen" is account-wide, not this nick.
+                const time = absoluteInfoTime(value);
+                if (time.length) r.lastSeen = time;
+            }
+        } else if (row(line, "Metadata")) {
+            const separator = value.indexOf(" = ");
+            if (separator >= 0 && icmp(value[0 .. separator], "URL") == 0)
+                r.website.observe(value[separator + 3 .. $]);
+        } else if (service.length && advertisesTaxonomy(line, service, requested, same)) r.taxonomyOffered = true;
+        else if (row(line, "Logins from")) r.own = true;
         else if (row(line, "Nicks")) r.nicks ~= value.split;
         else if (row(line, "Email")) r.email = value.endsWith(" (hidden)") ? value[0 .. $ - " (hidden)".length] : value;
         else if (row(line, "Flags")) r.flags = value.split(", ");
-        else if (row(line, "Channels")) r.channels = value;
         else if (line == r.account ~ " has enabled nick protection") r.protect = true;
         else if (line.startsWith(r.account ~ " has NOT COMPLETED registration verification")) r.unverified = true;
         else if (matchReply("%s has requested an email address change to %s on %*", line, caps) && caps[0] == r.account)
             r.pendingEmail = caps[1];
     }
+    // INFO omits User reg. when the nickname and account dates are equal.
+    if (!accountDateSeen) r.accountRegistered = r.nickRegistered;
     // Without nickname ownership the account's name is all there is to list.
     if (!r.ownership) r.nicks = [r.account];
     return r;
@@ -636,7 +684,7 @@ private AccountInfo parseInfo(const ref ServiceFrame f, string requested, Same s
 
 private void readInfo(ServicesTransaction txn, string name, void delegate(AccountInfo) done) {
     readFrame(txn, "INFO " ~ name, (ServiceFrame f) {
-        auto info = parseInfo(f, name, &txn.sameNick);
+        auto info = parseInfo(f, name, &txn.sameNick, txn.endpoint.nick);
         if (info.ok) return done(info);
         ServiceStatus status;
         string reason;
@@ -680,34 +728,27 @@ private Json view(string kind) {
     return Json(["kind": Json(kind), "provider": Json("atheme")]);
 }
 
-private Json infoJson(const ref AccountInfo i, bool own) {
+private Json infoJson(const ref AccountInfo i, bool own, string website = "", bool nickBound = true) {
     auto j = view("account");
     j["nick"] = i.nick;
     j["registered"] = i.registered;
     if (!i.registered) return j;
     j["account"] = i.account;
     j["confirmed"] = !i.unverified;
-    if (i.online) j["online"] = true;
+    if (i.accountRegistered.length) j["accountRegistered"] = i.accountRegistered;
+    if (nickBound && i.online) j["online"] = true;
+    if (nickBound && !i.online && i.lastSeen.length) j["lastSeen"] = i.lastSeen;
     Json[] fields;
     void field(string name, string value) {
         if (value.length) fields ~= Json(["name": Json(name), "value": Json(value)]);
     }
-    field("Account registered", i.accountRegistered.length ? i.accountRegistered : i.nickRegistered);
-    if (i.accountRegistered.length) field("Nick registered", i.nickRegistered);
-    field("Last seen", i.lastSeen);
+    if (i.accountRegistered.length && i.accountRegistered != i.nickRegistered) field("Nick registered", i.nickRegistered);
+    field("Website", website.length ? website : i.website.url);
     string flags;
     foreach (f; i.flags) flags ~= (flags.length ? ", " : "") ~ f;
     field("Flags", flags);
     if (i.protect) field("Nick protection", "on");
-    if (own) {
-        string nicks;
-        foreach (n; i.nicks) nicks ~= (nicks.length ? ", " : "") ~ n;
-        field("Nicks", nicks);
-        field("Email address", i.email);
-        field("Pending email address", i.pendingEmail);
-        field("Channels", i.channels);
-        j["ownAccount"] = true;
-    }
+    if (own) j["ownAccount"] = true;
     j["fields"] = Json(fields);
     return j;
 }
@@ -727,35 +768,49 @@ private void runInfo(ServicesTransaction txn) {
                     && (!reviewed.length || !txn.sameNick(info.nick, account)))
                 return txn.complete(ServiceStatus.unconfirmed, "account_mismatch");
             const own = signedIn(txn) && ownInfo(txn, info, txn.actor.account);
-            auto data = infoJson(info, own);
-            if (targetNick.length) {
-                data["targetNick"] = targetNick;
-                data["targetAccount"] = account;
-            }
-            if (own) return readOffer(txn, "COMMANDS", (Offer commands) {
-                readOffer(txn, "SET", (Offer options) {
-                    Json caps;
-                    putEvidence(caps, ServiceAction.accountGroups, HelpEvidence("allowed"));
-                    putEvidence(caps, ServiceAction.accountGroup, commands.evidence("GROUP"));
-                    putEvidence(caps, ServiceAction.accountRecover, commands.evidence("REGAIN"));
-                    putEvidence(caps, ServiceAction.accountPrivacy, options.evidence("HIDEMAIL"));
-                    txn.complete(ServiceStatus.confirmed, "", data, accountRevision(txn, info), caps);
+            const nickBound = !targetNick.length || txn.sameNick(info.nick, targetNick);
+
+            void finish(string website = "") {
+                auto data = infoJson(info, own, website, nickBound);
+                if (targetNick.length) {
+                    data["targetNick"] = targetNick;
+                    data["targetAccount"] = account;
+                }
+                if (own) return readOffer(txn, "COMMANDS", (Offer commands) {
+                    readOffer(txn, "SET", (Offer options) {
+                        Json caps;
+                        putEvidence(caps, ServiceAction.accountGroups, HelpEvidence("allowed"));
+                        putEvidence(caps, ServiceAction.accountGroup, commands.evidence("GROUP"));
+                        putEvidence(caps, ServiceAction.accountRecover, commands.evidence("REGAIN"));
+                        putEvidence(caps, ServiceAction.accountPrivacy, options.evidence("HIDEMAIL"));
+                        txn.complete(ServiceStatus.confirmed, "", data, accountRevision(txn, info), caps);
+                    });
                 });
-            });
-            if (signedIn(txn) || !txn.sameNick(account, txn.ownNick()))
-                return txn.complete(ServiceStatus.confirmed, "", data);
-            readOffer(txn, "COMMANDS", (Offer commands) {
-                Json caps;
-                auto identify = commands.evidence("IDENTIFY");
-                if (identify.state == "unsupported") identify = commands.evidence("LOGIN");
-                putEvidence(caps, ServiceAction.accountIdentify, identify);
-                auto register = commands.evidence("REGISTER");
-                if (info.registered && register.state == "allowed") register = HelpEvidence("denied", "nick_registered");
-                putRegistration(caps, ServiceAction.accountRegister, register, commands);
-                putRegistration(caps, ServiceAction.accountConfirm, commands.evidence("VERIFY"), commands);
-                putEvidence(caps, ServiceAction.accountGroup, commands.evidence("GROUP", true));
-                putEvidence(caps, ServiceAction.accountRecover, commands.evidence("REGAIN"));
-                txn.complete(ServiceStatus.confirmed, "", data, "", caps);
+                if (signedIn(txn) || !txn.sameNick(account, txn.ownNick()))
+                    return txn.complete(ServiceStatus.confirmed, "", data);
+                readOffer(txn, "COMMANDS", (Offer commands) {
+                    Json caps;
+                    auto identify = commands.evidence("IDENTIFY");
+                    if (identify.state == "unsupported") identify = commands.evidence("LOGIN");
+                    putEvidence(caps, ServiceAction.accountIdentify, identify);
+                    auto register = commands.evidence("REGISTER");
+                    if (info.registered && register.state == "allowed") register = HelpEvidence("denied", "nick_registered");
+                    putRegistration(caps, ServiceAction.accountRegister, register, commands);
+                    putRegistration(caps, ServiceAction.accountConfirm, commands.evidence("VERIFY"), commands);
+                    putEvidence(caps, ServiceAction.accountGroup, commands.evidence("GROUP", true));
+                    putEvidence(caps, ServiceAction.accountRecover, commands.evidence("REGAIN"));
+                    txn.complete(ServiceStatus.confirmed, "", data, "", caps);
+                });
+            }
+
+            // Use the operand advertised for this INFO query, which may be an
+            // alias. TAXONOMY's reply must name the canonical account.
+            if (!info.registered || info.website.found || !info.taxonomyOffered || !isValidServiceNick(account))
+                return finish();
+            const body_ = "TAXONOMY " ~ account;
+            if (!txn.fits(body_)) return finish();
+            readFrame(txn, body_, (ServiceFrame frame) {
+                finish(taxonomyWebsite(frame, info.account, &txn.sameNick));
             });
         });
     }
@@ -1424,6 +1479,69 @@ unittest {
 
     assert(parseInfo(reply("\x02bob\x02 is not registered."), "bob", same).ok);
     assert(!parseInfo(reply("\x02eve\x02 is not registered."), "bob", same).ok);
+}
+
+@("services atheme identity: account card dates and website contain only public INFO values")
+unittest {
+    import std.functional : toDelegate;
+    auto info = parseInfo(reply("Information on ali (account alice):",
+        "Registered : Dec 24 10:00:00 2026 +0000 (1 day ago)",
+        "User reg.  : Dec 01 10:00:00 2026 +0000 (3 weeks ago)",
+        "Last seen  : Dec 25 10:00:00 2026 +0000 (1 hour ago)",
+        "User seen  : now", "Logins from: alice", "Nicks      : alice ali",
+        "Email      : hidden@example.org (hidden)", "Metadata   : URL = https://profile.example/alice",
+        "Metadata   : private:URL = https://hidden.example/", "Metadata   : Pronouns = arbitrary",
+        "*** End of Info ***"), "ali", toDelegate(&sameText));
+    auto data = infoJson(info, true);
+    assert(data["accountRegistered"].get!string == "Dec 01 10:00:00 2026 +0000");
+    assert(data["lastSeen"].get!string == "Dec 25 10:00:00 2026 +0000");
+    auto rendered = data.toString();
+    assert(rendered.canFind("https://profile.example/alice"));
+    assert(!rendered.canFind("hidden") && !rendered.canFind("arbitrary"));
+    assert(!infoJson(info, false, "", false).toString().canFind("lastSeen"),
+        "The canonical nick's date must not be shown as another nick's last seen");
+
+    info = parseInfo(reply("Information on bob (account bob):",
+        "Registered : Dec 01 10:00:00 2026 +0000 (3 weeks ago)",
+        "Last seen  : (less than two weeks ago)",
+        "Last seen  : (hidden) Dec 24 10:00:00 2026 +0000 (1 day ago)",
+        "*** End of Info ***"), "bob", toDelegate(&sameText));
+    data = infoJson(info, false);
+    assert(data["accountRegistered"].get!string == "Dec 01 10:00:00 2026 +0000");
+    rendered = data.toString();
+    assert(!rendered.canFind("lastSeen") && !rendered.canFind("Dec 24"));
+}
+
+@("services atheme identity: TAXONOMY requires an exact offer and both canonical account markers")
+unittest {
+    import std.functional : toDelegate;
+    auto same = toDelegate(&sameText);
+    auto offer = parseInfo(reply("Information on ali (account alice):",
+        "2 custom metadata entries not shown; use /msg AtNick TAXONOMY ALI to view them.",
+        "*** End of Info ***"), "ali", same, "AtNick");
+    assert(offer.ok && offer.taxonomyOffered && offer.account == "alice");
+    assert(!advertisesTaxonomy("1 custom metadata entry not shown; use /msg AtNick TAXONOMY alice to view it.",
+        "AtNick", "ali", same));
+    assert(!advertisesTaxonomy("1 custom metadata entry not shown; use /msg MemoServ TAXONOMY alice to view it.",
+        "AtNick", "alice", same));
+    assert(!advertisesTaxonomy("1 custom metadata entry not shown; use /msg AtNick TAXONOMY bob to view it.",
+        "AtNick", "alice", same));
+    auto f = reply("Taxonomy for alice:", "private:URL                     : https://hidden.example/",
+        "Email                           : hidden@example.org",
+        "URL                             : https://profile.example/alice", "End of ALICE taxonomy.");
+    assert(taxonomyWebsite(f, offer.account, same) == "https://profile.example/alice");
+    assert(!taxonomyWebsite(f, "ali", same).length);
+    f.lines[$ - 1].plain = "End of bob taxonomy.";
+    assert(!taxonomyWebsite(f, "alice", same).length);
+    f = reply("Taxonomy for alice:", "Taxonomy for bob:", "URL                             : https://bob.example/",
+        "End of alice taxonomy.");
+    assert(!taxonomyWebsite(f, "alice", same).length);
+    f = reply("Taxonomy for alice:", "URL                             : https://user@example.org/",
+        "End of alice taxonomy.");
+    assert(!taxonomyWebsite(f, "alice", same).length);
+    f = reply("Taxonomy for alice:", "URL                             : https://first.example/",
+        "url                             : https://second.example/", "End of alice taxonomy.");
+    assert(!taxonomyWebsite(f, "alice", same).length);
 }
 
 @("services atheme identity: HELP lists loaded commands and the arguments of DROP")
