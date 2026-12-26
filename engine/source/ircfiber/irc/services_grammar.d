@@ -171,6 +171,41 @@ AnopeRelease anopeCandidateRelease(string versionText) @safe pure nothrow @nogc 
     return minor == '0' ? AnopeRelease.v2_0_20 : AnopeRelease.v2_1_pinned;
 }
 
+/// The services package behind a CTCP VERSION text, as far as its commands go.
+enum ServicesFamily : ubyte { unknown, anope20, anope21, atheme }
+
+ServicesFamily servicesFamily(string versionText) @safe pure nothrow @nogc {
+    final switch (anopeCandidateRelease(versionText)) {
+        case AnopeRelease.v2_0_20: return ServicesFamily.anope20;
+        case AnopeRelease.v2_1_pinned: return ServicesFamily.anope21;
+        case AnopeRelease.unknown: return isAthemeVersion(versionText) ? ServicesFamily.atheme : ServicesFamily.unknown;
+    }
+}
+
+/// Atheme puts its package name first: `atheme 7.2.12. <server> …` or `atheme-7.3.0-rc2 <server> …`.
+/// Networks run patched builds under their own version, so only the name counts.
+bool isAthemeVersion(string versionText) @safe pure nothrow @nogc {
+    string s = trimVersionWhitespace(versionText);
+    enum head = "VERSION ";
+    if (startsWithBytes(s, head)) s = trimVersionWhitespace(s[head.length .. $]);
+    enum name = "atheme";
+    if (s.length < name.length) return false;
+    foreach (i, char c; name) if ((s[i] | 0x20) != c) return false;
+    return s.length == name.length || s[name.length] == ' ' || s[name.length] == '-' || s[name.length] == '/';
+}
+
+@("services grammar: the VERSION text names the package")
+unittest {
+    assert(servicesFamily("atheme 7.2.12. services.example :abc [solanum] [enc:pbkdf2v2] Build Date: Dec 1 2026")
+        == ServicesFamily.atheme);
+    assert(servicesFamily("VERSION atheme-7.3.0-rc2 services.example :abc AHcjln [InspIRCd]") == ServicesFamily.atheme);
+    assert(servicesFamily("Atheme") == ServicesFamily.atheme);
+    assert(servicesFamily("Anope-2.1.28 (7ffb520) build #1") == ServicesFamily.anope21);
+    assert(servicesFamily("Anope-2.0.20 services.test") == ServicesFamily.anope20);
+    assert(servicesFamily("athemes 1") == ServicesFamily.unknown);
+    assert(servicesFamily("") == ServicesFamily.unknown);
+}
+
 /// Constructs the advertised family's decoder without inventing a VERSION.
 AnopeGrammar candidateAnopeGrammar(string versionText) {
     return new AnopeGrammar(anopeCandidateRelease(versionText));
@@ -1489,17 +1524,15 @@ version (ServicesWireHarness) {
                 "Bot will now kick for caps (they must constitute at least 10 characters and 25% of the entire message).", caps)
             && caps == ["10", "25"]);
 
+        // Frozen 2.0.20 catalogs: a corrected 2.1 translation is no longer contested.
         ok("grammar: contested translation never matches",
-            !g21.matches("\x02%s\x02 has no access on \x02%s\x02.", "bob wurde nach #c eingeladen.", caps)
-            && !g21.has("\x02%s\x02 has no access on \x02%s\x02.", "bob wurde nach #c eingeladen.")
-            && !g21.matches("\x02%s\x02 has been invited to \x02%s\x02.", "bob wurde nach #c eingeladen.", caps));
+            !g20.matches("\x02%s\x02 has no access on \x02%s\x02.", "bob wurde nach #c eingeladen.", caps)
+            && !g20.has("\x02%s\x02 has no access on \x02%s\x02.", "bob wurde nach #c eingeladen.")
+            && !g20.matches("\x02%s\x02 has been invited to \x02%s\x02.", "bob wurde nach #c eingeladen.", caps));
         size_t which;
         ok("grammar: equivalent messages do not contest each other",
-            g21.matchesAny(["You need to be identified to use this command.",
-                "You must be logged into an account to use that command."],
-                "Vous devez être identifié(e) pour utiliser cette commande.", caps, which) && which == 0
-            && !g21.matches("You need to be identified to use this command.",
-                "Vous devez être identifié(e) pour utiliser cette commande.", caps));
+            g20.matchesAny(["\x02%s\x02 has no access on \x02%s\x02.", "\x02%s\x02 has been invited to \x02%s\x02."],
+                "bob wurde nach #c eingeladen.", caps, which) && which == 0 && caps == ["bob", "#c"]);
 
         ok("grammar: several readings are ambiguous, not guessed",
             !g20.matches("%s is %s", "a is b is c", caps) && g20.has("%s is %s", "a is b is c")

@@ -61,6 +61,7 @@ private immutable string[] UNKNOWN_COMMAND = [
 ];
 
 /// A HELP query and the complete argument grammar it must advertise.
+/// `literal` also takes the 2.1 translations of its suffix, when there are any.
 enum ServiceSyntaxKind { catalog, literal, argumentless }
 struct ServiceSyntaxSpec {
     string command;
@@ -138,13 +139,38 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         case ServiceAction.channelModeLockChange: return [syntax("MODE", "channel LOCK {ADD|DEL|SET|LIST} [what]")];
         case ServiceAction.channelAkickAdd: return [syntax("AKICK", "channel ADD {nick | mask} [reason]")];
         case ServiceAction.channelAkickRemove: return [syntax("AKICK", "channel DEL {nick | mask | entry-num | list}")];
+        case ServiceAction.channelOptionSet: {
+            const option = servicesChannelOptionName(provider);
+            if (!option.length) return null;
+            return [syntax("SET " ~ option, option == "SIGNKICK" ? "channel {ON | LEVEL | OFF}" : "channel {ON | OFF}")];
+        }
+        case ServiceAction.channelEntryMessageList: return [syntax("ENTRYMSG", "channel LIST")];
+        case ServiceAction.channelEntryMessageAdd: return [syntax("ENTRYMSG", "channel ADD message")];
+        case ServiceAction.channelEntryMessageRemove: return [syntax("ENTRYMSG", "channel DEL num")];
+        case ServiceAction.channelSync: return [syntax("SYNC", "channel")];
+        case ServiceAction.channelClonePreview: case ServiceAction.channelClone:
+            return [syntax("CLONE", "channel target [what]")];
+        case ServiceAction.channelUp: return [syntax("UP", "[channel [nick]]")];
+        case ServiceAction.channelDown: return [syntax("DOWN", "[channel [nick]]")];
+        case ServiceAction.channelSeen: return [syntax("SEEN", "nick", ServiceSyntaxKind.literal)];
+        case ServiceAction.channelInvite: return [syntax("INVITE", "channel [nick]")];
+        case ServiceAction.channelUnbanSelf: return [syntax("UNBAN", "channel [nick]")];
+        case ServiceAction.channelJoinWithKey: return [syntax("GETKEY", "channel")];
         case ServiceAction.botList: return servicesReadSyntax(ServiceReadSyntax.botList, v21);
         case ServiceAction.botInfo: return servicesReadSyntax(ServiceReadSyntax.botInfo, v21);
         case ServiceAction.botAssign: return [syntax("ASSIGN", "channel nick")];
         case ServiceAction.botUnassign: return [syntax("UNASSIGN", "channel")];
+        // Our own Anope 2.1 module, as the relay below.
+        case ServiceAction.botAdd:
+        case ServiceAction.botMain:
+            return v21 ? [syntax("ADDBOT", "channel nick [MAIN]", ServiceSyntaxKind.literal),
+                syntax("ADDBOT", "channel nick [MAIN | EXTRA]", ServiceSyntaxKind.literal)] : null;
+        case ServiceAction.botRemove: return v21 ? [syntax("DELBOT", "channel nick", ServiceSyntaxKind.literal)] : null;
         case ServiceAction.botGreet: return [syntax("SET GREET", "channel {ON|OFF}")];
         case ServiceAction.botFantasy: return [syntax("SET FANTASY", "channel {ON|OFF}")];
-        // Our own Anope 2.1 module: none of these forms is in a shipped catalog.
+        case ServiceAction.botSay: return [syntax("SAY", "channel text")];
+        case ServiceAction.botAct: return [syntax("ACT", "channel text")];
+        // Our own Anope 2.1 module: upstream's catalogs have none of these forms.
         case ServiceAction.relayStatus: return relaySyntax(v21, "STATUS");
         case ServiceAction.relayPair: return relaySyntax(v21, "PAIR [IN | BOTH]");
         case ServiceAction.relayApprove: return relaySyntax(v21, "APPROVE");
@@ -164,6 +190,8 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         case ServiceAction.memoList: return servicesReadSyntax(ServiceReadSyntax.memoList, v21);
         case ServiceAction.memoRead: return [syntax("READ", "[channel] {num | list | LAST | NEW | ALL}")];
         case ServiceAction.memoSend: return [syntax("SEND", "{nick | channel} memo-text")];
+        case ServiceAction.memoCheck: return [syntax("CHECK", "nick", ServiceSyntaxKind.literal)];
+        case ServiceAction.memoCancel: return [syntax("CANCEL", "{nick | channel}")];
         case ServiceAction.memoDelete: return [syntax("DEL", "[channel] {num | list | LAST | ALL}")];
         case ServiceAction.memoIgnoreList: return [syntax("IGNORE", "[channel] LIST")];
         case ServiceAction.memoIgnoreAdd: return [syntax("IGNORE", "[channel] ADD entry")];
@@ -185,8 +213,27 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         // not have an additional command HELP gate.
         case ServiceAction.discover:
         case ServiceAction.channelInfo:
+        case ServiceAction.channelOptionList:
+        case ServiceAction.channelJoinAssist:
+        case ServiceAction.channelModerationReview:
+        case ServiceAction.channelModerationApply:
+        case ServiceAction.channelModerationList:
+        case ServiceAction.channelModerationRemove:
         case ServiceAction.channelAkickList:
         case ServiceAction.hostInfo: return null;
+    }
+}
+
+/// The closed Anope SET suffix for a validated wire option.
+string servicesChannelOptionName(string option) @safe pure nothrow @nogc {
+    switch (option) {
+        case "restricted": return "RESTRICTED";
+        case "secureOps": return "SECUREOPS";
+        case "peace": return "PEACE";
+        case "persist": return "PERSIST";
+        case "privateChannel": return "PRIVATE";
+        case "signKick": return "SIGNKICK";
+        default: return "";
     }
 }
 
@@ -345,6 +392,22 @@ private immutable string[] GLIST20_HELP = [
         ~ "group of the given nick.\nSpecifying a nick is limited to Services Operators.",
 ];
 
+/// 2.1 `HELP SET LIMIT` (ms_set.cpp) is one message too, so its syntax line is
+/// translated with the text and is no catalog entry of its own.
+enum HELP_LIMIT_21 = "Syntax: \x02LIMIT [\x1fchannel\x1f] \x1flimit\x1f\x02\n\n"
+    ~ "Sets the maximum number of memos you (or the given channel) are allowed to have. If you set this to 0, "
+    ~ "no one will be able to send any memos to you. However, you cannot set this any higher than %d.";
+private enum HELP_LIMIT_OPER_21 = "Syntax: \x02LIMIT [\x1fuser\x1f | \x1fchannel\x1f] {\x1flimit\x1f | NONE} [HARD]\x02\n\n"
+    ~ "Sets the maximum number of memos a user or channel is allowed to have. Setting the limit to 0 prevents the "
+    ~ "user from receiving any memos; setting it to \x02NONE\x02 allows the user to receive and keep as many memos "
+    ~ "as they want. If you do not give a nickname or channel, your own limit is set.\n\n"
+    ~ "Adding \x02HARD\x02 prevents the user from changing the limit. Not adding \x02HARD\x02 has the opposite "
+    ~ "effect, allowing the user to change the limit (even if a previous limit was set with \x02HARD\x02).\n\n"
+    ~ "This use of the \x02SET\x1BLIMIT\x02 command is limited to \x02Services Operators\x02. Other users may only "
+    ~ "enter a limit for themselves or a channel on which they have such privileges, may not remove their limit, "
+    ~ "may not set a limit above %d, and may not set a hard limit.";
+private immutable string[] LIMIT21_HELP = [HELP_LIMIT_21, HELP_LIMIT_OPER_21];
+
 /// Full command syntax, not just command availability or opertype permission.
 /// Braces and alternation are compared as literal documentation, never passed
 /// through the reply grammar's table-template capture machinery.
@@ -365,19 +428,24 @@ HelpEvidence classifyServicesCommandHelp(AnopeGrammar g, const ref ServiceSyntax
             return HelpEvidence("unsupported", "adapter_unavailable", available.permission);
         return available;
     }
+    if (g.v21 && sameAsciiFold(spec.command, "SET LIMIT") && g.hasAny(LIMIT21_HELP, frame))
+        return HelpEvidence("allowed", "", available.permission);
     string[] suffixes;
+    void addTranslations() {
+        if (!spec.suffix.length || !g.knows(spec.suffix)) return;
+        foreach (variant; g.variants(spec.suffix))
+            if (!g.contested(spec.suffix, variant)) suffixes ~= variant;
+    }
     final switch (spec.kind) {
         case ServiceSyntaxKind.argumentless:
             if (!spec.suffix.length) suffixes = [""];
             break;
         case ServiceSyntaxKind.literal:
             if (spec.suffix.length) suffixes = [normalizeServiceText(spec.suffix)];
+            if (g.v21) addTranslations();
             break;
         case ServiceSyntaxKind.catalog:
-            if (spec.suffix.length && g.knows(spec.suffix)) {
-                foreach (variant; g.variants(spec.suffix))
-                    if (!g.contested(spec.suffix, variant)) suffixes ~= variant;
-            }
+            addTranslations();
             break;
     }
     foreach (suffix; suffixes)
@@ -927,6 +995,25 @@ version (ServicesWireHarness) {
         ok("syntax: translated label and catalog suffix prove the same ADD and DEL",
             actionHelp(ServiceAction.channelAccessSet, frenchSyntax).state == "allowed"
             && actionHelp(ServiceAction.channelAccessRemove, frenchSyntax).state == "allowed");
+        // SendSyntax translates our modules' argument forms as well.
+        auto italianRelay = frame("Sintassi: RELAY \x1Fcanale\x1F PAIR [IN | BOTH]", "          RELAY \x1Fcanale\x1F STATUS");
+        ok("syntax: translated RELAY forms prove exactly their own action",
+            actionHelp(ServiceAction.relayStatus, italianRelay).state == "allowed"
+            && actionHelp(ServiceAction.relayPair, italianRelay).state == "allowed"
+            && actionHelp(ServiceAction.relayPause, italianRelay).state == "unsupported");
+        // "channel nick" is in the catalogs, "channel nick [MAIN]" is not.
+        auto italianDelbot = frame("Sintassi: DELBOT \x1Fcanale\x1F \x1Fnick\x1F");
+        ok("syntax: multi-bot forms are proven under a translated label, each by its own command",
+            actionHelp(ServiceAction.botRemove, italianDelbot).state == "allowed"
+            && actionHelp(ServiceAction.botAdd, italianDelbot).state != "allowed"
+            && actionHelp(ServiceAction.botAdd,
+                frame("Sintassi: ADDBOT \x1Fchannel\x1F \x1Fnick\x1F [MAIN]")).state == "allowed");
+        ok("syntax: translated SET LIMIT help is recognised as its one whole message",
+            actionHelp(ServiceAction.memoLimitSet, frame("Sintassi: LIMIT [canale] limite", " ",
+                "Imposta il numero massimo di memo che tu (o il canale specificato) potete avere. Se lo imposti a 0,",
+                "nessuno potrà inviarti memo. Non puoi però impostare un valore superiore a 20.")).state == "allowed"
+            && actionHelp(ServiceAction.memoLimitSet,
+                frame("Sintassi: LIMIT [canale] limite", " ", "Imposta un altro testo.")).state != "allowed");
         ok("syntax: wrong arguments and wrong command cannot prove a mutation",
             actionHelp(ServiceAction.channelAccessSet,
                 frame("Syntax: ACCESS channel ADD mask")).state == "unsupported"

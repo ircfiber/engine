@@ -1048,12 +1048,27 @@ private enum SERVICES_PAYLOAD_TAKE_LUA =
 /// Writes the reply only while this engine still holds the network
 /// (KEYS[1] assignments hash, ARGV[1] network, ARGV[2] server), keeps the
 /// first result only, and expires the list.
-private enum SERVICES_REPLY_LUA =
-    "if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end "
-    ~ "redis.call('RPUSH', KEYS[2], ARGV[3]) "
-    ~ "redis.call('LTRIM', KEYS[2], 0, 0) "
-    ~ "redis.call('EXPIRE', KEYS[2], tonumber(ARGV[4])) "
-    ~ "return 1";
+private enum SERVICES_REPLY_LUA = `
+if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+if #KEYS == 4 then
+    -- A confirmed timed MODE may outlive the waiting gateway. Keep only its
+    -- structured list tuple, only for the matching pre-existing intent.
+    local pending = redis.call('GET', KEYS[3])
+    if pending then
+        local ok, job = pcall(cjson.decode, pending)
+        local ttl = redis.call('PTTL', KEYS[3])
+        if ok and type(job) == 'table' and ttl > 0 and job.phase == 'adding'
+            and job.owner == ARGV[5] and job.network == ARGV[1] and job.epoch == ARGV[6]
+            and job.channel == ARGV[7] and job.mask == ARGV[8] then
+            redis.call('SET', KEYS[4], ARGV[9], 'PX', ttl, 'NX')
+        end
+    end
+end
+redis.call('RPUSH', KEYS[2], ARGV[3])
+redis.call('LTRIM', KEYS[2], 0, 0)
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[4]))
+return 1
+`;
 
 /// Clock skew tolerated for a gateway timestamp from the future.
 private enum long SERVICES_FUTURE_SKEW_MS = 5_000;
@@ -1280,11 +1295,21 @@ private void handleServicesCommand(ref EngineContext ctx, string networkId, IRCC
 /// Fenced, bounded, expiring reply write. Never throws.
 private void writeServicesReply(RedisStorage redis, string serverId, string owner, string networkId,
         ServicesResult r) nothrow {
-    import ircfiber.services.protocol : ServicesKeys;
+    import ircfiber.services.protocol : ServicesKeys, ServiceAction, ServiceStatus;
     try {
-        const key = ServicesKeys.reply(owner, networkId, r.requestId);
-        auto reply = redis.getDb().eval!long(SERVICES_REPLY_LUA, [RedisKeys.networkAssignments(), key],
-            networkId, serverId, boundedServicesReply(r), ServicesKeys.replyTTLSeconds.to!string);
+        auto keys = [RedisKeys.networkAssignments(), ServicesKeys.reply(owner, networkId, r.requestId)];
+        auto args = [networkId, serverId, boundedServicesReply(r), ServicesKeys.replyTTLSeconds.to!string];
+        if (r.action == ServiceAction.channelModerationApply && r.status == ServiceStatus.confirmed
+                && r.data.type == Json.Type.object && r.data["kind"].type == Json.Type.string
+                && r.data["kind"].get!string == "channelModerationEntry"
+                && r.data["channel"].type == Json.Type.string && r.data["mask"].type == Json.Type.string
+                && r.data["setBy"].type == Json.Type.string && r.data["setAt"].type == Json.Type.int_) {
+            auto proof = Json(["mask": r.data["mask"], "setBy": r.data["setBy"], "setAt": r.data["setAt"]]);
+            keys ~= ServicesKeys.moderationIntent(r.requestId);
+            keys ~= ServicesKeys.moderationEvidence(r.requestId);
+            args ~= [owner, r.connectionEpoch, r.data["channel"].get!string, r.data["mask"].get!string, proof.toString()];
+        }
+        auto reply = redis.getDb().eval!long(SERVICES_REPLY_LUA, keys, args);
         const written = reply.empty ? 0 : reply.front;
         if (written != 1)
             logJsonMap("info", "services", "Services reply not written: network no longer assigned here",
