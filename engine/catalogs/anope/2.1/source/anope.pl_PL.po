@@ -2161,6 +2161,11 @@ msgstr "Łącze dla %s jest już tutaj zatwierdzone."
 msgid "Approved. Now waiting for %s to agree."
 msgstr "Zatwierdzono. Oczekiwanie na zgodę %s."
 
+#: modules/bridgeserv/linkdesk.cpp
+#, c-format
+msgid "Approved. Waiting for the relay to notify %s."
+msgstr "Zatwierdzono. Oczekiwanie, aż przekaźnik powiadomi grupę %s."
+
 #: modules/bridgeserv/linkdesk.cpp:595
 #, c-format
 msgid "The relay is on: %s is linked with %s."
@@ -2265,6 +2270,10 @@ msgstr "Łączy kanał z grupą w Signal lub kanałem na Discordzie, dzięki cze
 #: modules/bridgeserv/linkdesk.cpp:875
 msgid "PAIR gives you a code. A group admin on Signal, or somebody who manages the Discord server, uses it there within ten minutes. With IN, messages only come into IRC; with BOTH, messages from the channel are sent there too."
 msgstr "PAIR wyświetla kod. Administrator grupy w Signal lub osoba zarządzająca serwerem Discord używa go tam w ciągu dziesięciu minut. Przy użyciu IN wiadomości są przekazywane tylko do IRC; przy użyciu BOTH wiadomości z kanału są również wysyłane tam."
+
+#: modules/bridgeserv/linkdesk.cpp
+msgid "PAIR gives you a code valid for ten minutes. Any Signal group member can send /pair and the code to the relay privately or in the group. On Discord, a server manager uses /pair in the channel. With IN, messages only come into IRC; with BOTH, messages from the channel are sent there too."
+msgstr "Polecenie PAIR wyświetla kod ważny przez dziesięć minut. Każdy członek grupy w Signalu może wysłać do przekaźnika /pair i kod prywatnie lub w grupie. Na Discordzie osoba zarządzająca serwerem używa /pair na kanale. W trybie IN wiadomości trafiają tylko do IRC; w trybie BOTH wiadomości z kanału IRC są też wysyłane w drugą stronę."
 
 #: modules/bridgeserv/linkdesk.cpp:881
 msgid "Then both sides are asked to agree. STATUS shows which group or channel used the code; check that it is the right one before you APPROVE it. Nothing is copied until both sides have agreed, and nothing that was written before."

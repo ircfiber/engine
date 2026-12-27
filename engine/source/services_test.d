@@ -1224,6 +1224,7 @@ void fingerprintChecks() {
         string presence;
         string state = "not linked";
         string code, room, approvedHere;
+        bool notifying;
         string statusForm = "STATUS";
         string pairReply;
         string[] rows(string header, string[2][] values) {
@@ -1252,17 +1253,22 @@ void fingerprintChecks() {
                 if (state != "not linked") values ~= ["Direction", "both ways"];
                 values ~= ["Replies", "available"];
                 if (approvedHere.length) values ~= ["Approved here by", approvedHere];
+                if (notifying) values ~= ["Approved there by", "Kit"];
                 if (code.length) values ~= [["Code", code], ["Code expires in", "600 seconds"]];
                 return rows("Relay for channel \x02#c\x02:", values);
             }
             if (body == "RELAY #c PAIR BOTH") {
                 state = "waiting for the code";
                 code = "8N3-K7P";
-                return [pairReply, "Send it in the Signal group."];
+                return [pairReply, "1. On Signal, add \x02ircfiber.01\x02 to the group.",
+                    "2. Send the relay a private message on Signal: \x02/pair " ~ code ~ "\x02",
+                    "3. Choose the group if asked and reply YES. On IRC, check STATUS and APPROVE the link."];
             }
             if (body == "RELAY #c APPROVE") {
-                state = "on";
                 approvedHere = "acct";
+                if (notifying)
+                    return ["Approved. Waiting for the relay to notify \x02Night Owls\x02."];
+                state = "on";
                 return ["The relay is on: \x02#c\x02 is linked with \x02Night Owls\x02."];
             }
             return ["Unknown command " ~ body ~ ". Type /msg BotServ HELP for help."];
@@ -1296,8 +1302,9 @@ void fingerprintChecks() {
         ok("relay wire: PAIR is confirmed by STATUS and hands over the code",
             r.last.status == ServiceStatus.confirmed && r.last.data["state"].get!string == "code"
             && r.last.data["code"].get!string == "8N3-K7P" && countBody(r, "RELAY #c PAIR BOTH") == 1);
-        ok("relay wire: the code is not in the details, other lines are",
-            r.last.details.length == 1 && r.last.details[0].canFind("Signal group"));
+        ok("relay wire: keep the consent instructions but not the code or the command containing it",
+            r.last.details.any!(line => line.canFind("reply YES") && line.canFind("STATUS and APPROVE"))
+            && !r.last.details.any!(line => line.canFind(code) || line.canFind("/pair")));
 
         state = "waiting for approval";
         room = "Night Owls";
@@ -1316,6 +1323,22 @@ void fingerprintChecks() {
             r.last.status == ServiceStatus.rejected && r.last.reasonCode == "already_linked"
             && countBody(r, "RELAY #c PAIR BOTH") == 1);
 
+        state = "waiting for approval";
+        approvedHere = null;
+        notifying = true;
+        drive(ServiceAction.relayStatus, CHANNEL);
+        drive(ServiceAction.relayApprove, CHANNEL, r.last.revision);
+        ok("relay wire: approval is confirmed while Signal is notifying the group",
+            r.last.status == ServiceStatus.confirmed && r.last.data["state"].get!string == "approval"
+            && r.last.data["approvedHere"].get!string == "acct" && r.last.data["approvedThere"].get!string == "Kit"
+            && countBody(r, "RELAY #c APPROVE") == 2);
+        state = "on";
+        drive(ServiceAction.relayStatus, CHANNEL);
+        ok("relay wire: a later STATUS confirms activation without another APPROVE",
+            r.last.status == ServiceStatus.confirmed && r.last.data["state"].get!string == "on"
+            && countBody(r, "RELAY #c APPROVE") == 2);
+
+        notifying = false;
         state = "not linked";
         room = approvedHere = null;
         drive(ServiceAction.relayStatus, CHANNEL);
