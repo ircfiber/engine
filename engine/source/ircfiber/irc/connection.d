@@ -23323,7 +23323,7 @@ Ircv3Check[] metaPublicationRegressionChecks() {
         publications[$ - 1]["servicesLegacyAuthPending"].get!long == 3
         && c.metaBuildOperations == 0);
 
-    registerServicesOperation(ServiceAction.accountInfo, new WireInfoOperation);
+    registerServicesOperation(ServicesProvider.anope, ServiceAction.accountInfo, new WireInfoOperation);
     c.sessionNick = "me";
     c.processLine(":s 900 me me!u@h acct :You are now logged in as acct");
     auto typed = parseJsonString(`{"params":{"account":"acct"}}`);
@@ -26914,7 +26914,7 @@ unittest {
 version (ServicesWireHarness) {
 
 import ircfiber.irc.services : ServicesOperation, ServicesTransaction, ServicesEndpoint, ServiceFrame,
-    ServiceFrameSpec, ServiceFrameOutcome, registerServicesOperation, clearServicesOperations;
+    ServiceFrameSpec, ServiceFrameOutcome, registerServicesOperation, clearServicesOperations, setLegacyAuthTerminalClassifier;
 
 /// One named services-transport check over a localhost socket, printed by
 /// the `services-test` runner.
@@ -26957,7 +26957,7 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
     import ircfiber.services.config : ServicePin, ServiceId, ServicesProvider;
     import ircfiber.services.protocol : ServiceAction, ServiceStatus;
     import ircfiber.irc.services_channel : registerChannelServicesOperations;
-    import ircfiber.irc.services_identity : registerIdentityServicesOperations;
+    import ircfiber.irc.services_identity : legacyAuthTerminal, registerIdentityServicesOperations;
     import ircfiber.irc.services_join_assist : registerJoinAssistOperations;
     import ircfiber.irc.services_moderation : registerModerationOperations;
 
@@ -26977,6 +26977,7 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
     enum memoBefore = "Nov 16 12:00:00 2026 UTC";
     string memoTime = memoBefore;
     string memoAfterCancel;
+    enum fixtureVersion = "Anope-2.1.28 (7ffb520) build #1 -- InspIRCd 4+";
     enum netcraveVersion = "Anope-2.1.27-git (1947276) build #1, compiled Mon Sep 28 2026 08:19:33 UTC, flags DG -- InspIRCd 4+ -- enc_sha2";
     string modRow;
     string respond(string line) {
@@ -27055,7 +27056,7 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
         const body_ = line[to.length .. $];
         if (body_ == "\x01VERSION\x01")
             return svc ~ "NOTICE me :\x01VERSION "
-                ~ (candidateMode ? netcraveVersion : "Anope-2.1.test services.test -- inspircd4") ~ "\x01\r\n";
+                ~ (candidateMode ? netcraveVersion : fixtureVersion) ~ "\x01\r\n";
         if (body_.startsWith("\x01PING ")) {
             // Inject a reminder only in the transport-only cases. Their
             // disconnect can leave a start fence without any end fence.
@@ -27104,7 +27105,7 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
     cfg.services.pins[ServiceId.memoServ] = ServicePin("MemoServ", "services", "services.test");
     auto c = new PersistentIRCClient(cfg, ch);
     auto op = new WireInfoOperation;
-    registerServicesOperation(ServiceAction.accountInfo, op);
+    registerServicesOperation(ServicesProvider.anope, ServiceAction.accountInfo, op);
     IRCRawEvent[] events;
     void cleanup() {
         try clearServicesOperations(); catch (Exception) {}
@@ -27173,7 +27174,7 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
     check("the pinned NickServ is verified with its CTCP VERSION; absent services say so",
         data.type == Json.Type.object
         && data["services"]["nickserv"]["pin"].get!string == "verified"
-        && data["services"]["nickserv"]["version"].get!string.startsWith("Anope-2.1.test")
+        && data["services"]["nickserv"]["version"].get!string == fixtureVersion
         && data["services"]["chanserv"]["pin"].get!string == "absent"
         && data["approvedServer"].get!string == "services.test");
     check("discovery WHOIS/VERSION replies never reach the event channel",
@@ -27276,6 +27277,7 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
 
     // Use the same localhost peer and real client for grammar proof. The
     // WireInfoOperation cases above deliberately remain transport-only.
+    clearServicesOperations();
     candidateMode = true;
     compatibleTopic = true;
     registerChannelServicesOperations();
@@ -27360,6 +27362,8 @@ ServicesWireCheck[] servicesTransportWireChecks(out string[] wire) {
         && cycleReview.revision.length && cycleReview.revision != joinReview.revision);
 
     registerIdentityServicesOperations();
+    setLegacyAuthTerminalClassifier(&legacyAuthTerminal);
+    scope (exit) setLegacyAuthTerminalClassifier(null);
     enum memoParams = `{"account":"bob"}`;
     auto memo = run(request(ServiceAction.memoCheck, memoParams, "acct"));
     check("CHECK verifies the recipient through NickServ and yields only account, unread and time",
@@ -27535,7 +27539,7 @@ ServicesWireCheck[] servicesLegacyMetaChecks() {
     check("and the tentative ledger entry is undone",
         c.services.legacyAuthPending() == 1 && c.snapshotSession(false).servicesLegacyAuthPending == 1);
 
-    registerServicesOperation(ServiceAction.accountInfo, new WireInfoOperation);
+    registerServicesOperation(ServicesProvider.anope, ServiceAction.accountInfo, new WireInfoOperation);
     auto j = parseJsonString(`{"params":{"account":"acct"}}`);
     j["requestId"] = randomUUID().toString();
     j["action"] = "accountInfo";

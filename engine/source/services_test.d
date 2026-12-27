@@ -115,7 +115,8 @@ final class ScriptOp : ServicesOperation {
     ServiceFrame[] frames;
     void delegate(ServicesTransaction, ServiceFrame[]) finish;
     bool throwOnRun;
-    bool supports(const ref ServicesEndpoint ep) { return true; }
+    string refusedVersion;
+    bool supports(const ref ServicesEndpoint ep) { return ep.version_ != refusedVersion; }
     void run(ServicesTransaction txn) {
         if (throwOnRun) throw new Exception("adapter bug");
         frames = null;
@@ -207,11 +208,89 @@ struct Rig {
     ServicesResult last() { return results.length ? results[$ - 1] : ServicesResult.init; }
 }
 
+/// The decoders deliberately overlap so this tests dispatch, not their predicates.
+void providerDispatchChecks() {
+    stderr.writeln("\n[services.dispatch] pinned provider and action");
+    enum info = ServiceAction.accountInfo;
+    enum params = `{"account":"acct"}`;
+    enum anopeVersion = "Anope-2.1.29 (1935155) build #1 -- InspIRCd 4+";
+    enum athemeVersion = "atheme-7.3.0-rc2 services.test :lab [InspIRCd]";
+    enum versionProbe = "PRIVMSG NickServ@services.test :\x01VERSION\x01";
+    enum bodies = ["INFO acct", "TAXONOMY acct"];
+    enum replies = ["Information about nick acct:", "Taxonomy for acct:"];
+
+    ScriptOp adapter(string body, string reply) {
+        auto op = new ScriptOp;
+        op.specs = [ServiceFrameSpec([body])];
+        op.finish = (ServicesTransaction txn, ServiceFrame[] frames) {
+            const f = frames[0];
+            const matched = f.outcome == ServiceFrameOutcome.completed && f.lines.length == 1
+                && f.lines[0].plain == reply;
+            txn.complete(matched ? ServiceStatus.confirmed : ServiceStatus.unconfirmed,
+                matched ? "" : "unrecognized_reply", matched ? Json(reply) : Json.undefined);
+        };
+        return op;
+    }
+    foreach (athemeFirst; [false, true]) {
+        auto anope = adapter(bodies[0], replies[0]);
+        auto atheme = adapter(bodies[1], replies[1]);
+        auto providers = [ServicesProvider.anope, ServicesProvider.atheme];
+        foreach (i; 0 .. providers.length) {
+            const j = athemeFirst ? 1 - i : i;
+            registerServicesOperation(providers[j], info, j ? atheme : anope);
+        }
+        registerServicesOperation(ServicesProvider.anope, ServiceAction.accountGroups, anope);
+        scope (exit) clearServicesOperations();
+
+        string order = athemeFirst ? "Atheme first" : "Anope first";
+        foreach (i, versionText; [anopeVersion, athemeVersion]) {
+            auto r = Rig.make();
+            r.host.cfg.provider = ServicesProvider.auto_;
+            r.run(r.request(info, params));
+            r.verify("services.test", "services.test", "NickServ", versionText);
+            void nextFence(size_t n) {
+                r.host.now += SERVICES_PACE_STEP_MS;
+                r.t.tick();
+                r.host.drain();
+                if (r.fence(n).length) r.fenceReply(n);
+            }
+            nextFence(0);
+            r.host.now += SERVICES_PACE_STEP_MS;
+            r.t.tick();
+            r.host.drain();
+            r.feed(SVC ~ "NOTICE me :" ~ replies[i]);
+            nextFence(1);
+            enum target = "PRIVMSG NickServ@services.test :";
+            ok(order ~ ": pinned " ~ providers[i].to!string ~ " uses only its own command and parser",
+                r.last.status == ServiceStatus.confirmed && r.last.data == Json(replies[i])
+                && r.host.written.canFind(target ~ bodies[i]) && !r.host.written.canFind(target ~ bodies[1 - i]));
+        }
+
+        void refused(ServiceAction action, string parameters, string versionText, string reason,
+                string whoisHost = "services.test") {
+            auto r = Rig.make();
+            r.host.cfg.provider = ServicesProvider.auto_;
+            r.run(r.request(action, parameters));
+            r.verify(whoisHost, "services.test", "NickServ", versionText);
+            const expected = whoisHost == "services.test" ? ["WHOIS NickServ", versionProbe] : ["WHOIS NickServ"];
+            ok(order ~ ": " ~ reason ~ " for " ~ action.to!string ~ " on " ~ versionText ~ " (no command sent)",
+                r.last.status == ServiceStatus.unavailable && r.last.reasonCode == reason
+                && r.host.written == expected);
+        }
+
+        refused(info, params, "OtherServices 3.0 services.test", "version_unsupported");
+        refused(ServiceAction.accountGroups, `{}`, athemeVersion, "version_unsupported");
+        refused(info, params, athemeVersion, "pin_mismatch", "unapproved.test");
+        atheme.refusedVersion = athemeVersion;
+        refused(info, params, athemeVersion, "version_unsupported");
+    }
+}
+
 void transportChecks() {
     stderr.writeln("\n[services.transport] admission, trust, frames, lifecycle, privacy");
     auto op = new ScriptOp;
-    registerServicesOperation(ServiceAction.accountInfo, op);
-    registerServicesOperation(ServiceAction.accountIdentify, op);
+    registerServicesOperation(ServicesProvider.anope, ServiceAction.accountInfo, op);
+    registerServicesOperation(ServicesProvider.anope, ServiceAction.accountIdentify, op);
     scope (exit) clearServicesOperations();
     void confirmIfReplied() {
         op.finish = (ServicesTransaction txn, ServiceFrame[] fs) {
@@ -515,8 +594,8 @@ void transportChecks() {
     // ── secondary-service frames (frameOn) ───────────────────────────
     {
         auto peerOp = new PeerOp;
-        registerServicesOperation(ServiceAction.hostInfo, peerOp);
-        registerServicesOperation(ServiceAction.botInfo, peerOp);
+        registerServicesOperation(ServicesProvider.anope, ServiceAction.hostInfo, peerOp);
+        registerServicesOperation(ServicesProvider.anope, ServiceAction.botInfo, peerOp);
         auto r = Rig.make();
         auto q = r.request(ServiceAction.hostInfo, `{}`);
         r.run(q);
@@ -685,7 +764,7 @@ void mutationPreflightChecks() {
     enum params = `{"channel":"#c","account":"targetacct","targetNick":"target","provider":"xop","value":"HOP"}`;
     enum chanServ = ":ChanServ!services@services.test ";
     auto op = new ScriptOp;
-    registerServicesOperation(ServiceAction.channelAccessSet, op);
+    registerServicesOperation(ServicesProvider.anope, ServiceAction.channelAccessSet, op);
     scope (exit) clearServicesOperations();
     auto spec = ServiceFrameSpec([body]);
     spec.mutating = true;
@@ -746,7 +825,7 @@ void frameBoundsChecks() {
     op.finish = (ServicesTransaction txn, ServiceFrame[] frames) {
         txn.complete(ServiceStatus.confirmed);
     };
-    registerServicesOperation(ServiceAction.accountInfo, op);
+    registerServicesOperation(ServicesProvider.anope, ServiceAction.accountInfo, op);
     scope (exit) clearServicesOperations();
     {
         auto r = Rig.make();
@@ -796,7 +875,7 @@ void credentialDetailsChecks() {
         txn.complete(ServiceStatus.unconfirmed, "unrecognized_reply", Json.undefined, "",
             Json.undefined, txn.details(frames[0].lines));
     };
-    registerServicesOperation(ServiceAction.accountIdentify, op);
+    registerServicesOperation(ServicesProvider.anope, ServiceAction.accountIdentify, op);
     scope (exit) clearServicesOperations();
     auto r = Rig.make();
     auto params = Json(["account": Json("acct"), "password": Json(password)]);
@@ -813,10 +892,11 @@ void credentialDetailsChecks() {
 }
 
 void nativeIdentityChecks() {
-    import ircfiber.irc.services_identity : registerIdentityServicesOperations;
+    import ircfiber.irc.services_identity : legacyAuthTerminal, registerIdentityServicesOperations;
     import ircfiber.irc.services_grammar : ANOPE_21_VERSION;
     stderr.writeln("\n[services.native.identity] self evidence versus public NickServ INFO");
     registerIdentityServicesOperations();
+    setLegacyAuthTerminalClassifier(&legacyAuthTerminal);
     scope (exit) {
         clearServicesOperations();
         setLegacyAuthTerminalClassifier(null);
@@ -949,7 +1029,7 @@ void nativeIdentityChecks() {
 
 /// Candidate fingerprints must constrain real adapters, not just recognize a banner.
 void fingerprintChecks() {
-    import ircfiber.irc.services_identity : registerIdentityServicesOperations;
+    import ircfiber.irc.services_identity : legacyAuthTerminal, registerIdentityServicesOperations;
     import ircfiber.irc.services_channel : registerChannelServicesOperations;
     import ircfiber.irc.services_staff : registerStaffServicesOperations;
     import ircfiber.irc.services_atheme_bot : registerAthemeBotOperations;
@@ -959,6 +1039,7 @@ void fingerprintChecks() {
     stderr.writeln("\n[services.fingerprint] real candidate adapters and command evidence");
     enum netcrave = "Anope-2.1.27-git (1947276) build #1, compiled Mon Sep 28 2026 08:19:33 UTC, flags DG -- InspIRCd 4+ -- enc_sha2";
     registerIdentityServicesOperations();
+    setLegacyAuthTerminalClassifier(&legacyAuthTerminal);
     registerChannelServicesOperations();
     registerStaffServicesOperations();
     registerAthemeBotOperations();
@@ -2277,10 +2358,11 @@ void wireChecks() {
 /// These controls exercise the real externally pinned 2.0 adapter: neither
 /// the recognized acknowledgement nor the rename can replace an end fence.
 void recoveryTransitionChecks() {
-    import ircfiber.irc.services_identity : registerIdentityServicesOperations;
+    import ircfiber.irc.services_identity : legacyAuthTerminal, registerIdentityServicesOperations;
 
     stderr.writeln("\n[services.recovery] Anope 2.0 own-nick transition controls");
     registerIdentityServicesOperations();
+    setLegacyAuthTerminalClassifier(&legacyAuthTerminal);
     scope (exit) {
         clearServicesOperations();
         setLegacyAuthTerminalClassifier(null);
@@ -2359,10 +2441,11 @@ void recoveryTransitionChecks() {
 /// pre-reads, review revisions, writes and read-backs against scripted
 /// Anope 2.1 replies, plus the managed-network and 2.0 refusals.
 void accountHubChecks() {
-    import ircfiber.irc.services_identity : registerIdentityServicesOperations;
+    import ircfiber.irc.services_identity : legacyAuthTerminal, registerIdentityServicesOperations;
     import ircfiber.irc.services_grammar : ANOPE_21_VERSION;
     stderr.writeln("\n[services.account.hub] NickServ account hub adapters");
     registerIdentityServicesOperations();
+    setLegacyAuthTerminalClassifier(&legacyAuthTerminal);
     scope (exit) {
         clearServicesOperations();
         setLegacyAuthTerminalClassifier(null);
@@ -3082,6 +3165,46 @@ void moderationChecks() {
     }
 
     // ── list and exact removal ───────────────────────────────────────
+    {
+        auto n = ModerationNet.make();
+        n.r.host.managed = false;
+        n.r.host.cfg.provider = ServicesProvider.auto_;
+        n.bans = ["m:*!*@other.host op!o@h 1600000000"];
+        auto v = n.run(Review, `{"channel":"#c","operation":"mute","targetNick":"guest"}`);
+        auto a = n.run(Apply, `{"channel":"#c","operation":"mute","targetNick":"guest","subject":"host","durationSec":3600,"mask":"m:*!*@guest.host"}`, v.revision);
+        ok("an Auto mute reviewed before Anope discovery stays valid with the cached endpoint",
+            v.status == ServiceStatus.confirmed && a.status == ServiceStatus.confirmed
+            && n.sent("WHOIS ChanServ") == 1 && n.wrote("MODE #c +b m:*!*@guest.host"));
+    }
+    {
+        auto n = ModerationNet.make();
+        n.r.host.managed = false;
+        n.r.host.cfg.provider = ServicesProvider.atheme;
+        n.bans = ["*!*@bob.host op!o@h 1600000000", "R:Bobby op!o@h 1600000001",
+            "m:*!*@bob.host ChanServ 1600000002", "m:*!*@guest.host ChanServ 1600000003"];
+        auto v = n.run(Review, `{"channel":"#c","operation":"unban","targetNick":"bob"}`);
+        ok("Atheme nickname unban finds both ordinary bans and only this person's quiet",
+            v.status == ServiceStatus.confirmed && v.data["entries"].length == 3
+            && v.data["entries"][2]["mask"].get!string == "m:*!*@bob.host");
+    }
+    foreach (mask; ["mute:account:Bobby", "m:R:Bobby", "m:*!*@bob.host"]) {
+        auto n = ModerationNet.make();
+        n.r.host.managed = false;
+        n.r.host.cfg.provider = ServicesProvider.atheme;
+        n.bans = [mask ~ " op!o@h 1600000000"];
+        const row = `{"channel":"#c","mask":"` ~ mask ~ `","gatewayExpiry":true`;
+        auto v = n.run(List, row ~ "}");
+        const remove = row ~ `,"setBy":"op!o@h","setAt":1600000000}`;
+        n.bans[0] = mask ~ " op!o@h 1600000001";
+        auto replaced = n.run(Remove, remove, v.revision);
+        ok("a replacement is never expired for " ~ mask,
+            replaced.status == ServiceStatus.stale && n.sent("MODE #c -b") == 0);
+        n.bans[0] = mask ~ " op!o@h 1600000000";
+        auto a = n.run(Remove, remove, v.revision);
+        ok("gateway-owned expiry keeps exact live removal on Atheme for " ~ mask,
+            v.status == ServiceStatus.confirmed && a.status == ServiceStatus.confirmed
+            && n.wrote("MODE #c -b " ~ mask) && n.sent("PRIVMSG") == 0 && !n.bans.length);
+    }
     enum REMOVE = `{"channel":"#c","mask":"*!*@bob.host","setBy":"op!o@h","setAt":1600000000}`;
     enum FILTER = `{"channel":"#c","mask":"*!*@bob.host"}`;
     {
@@ -3157,6 +3280,7 @@ void moderationChecks() {
 int main() {
     recoveryTransitionChecks();
     nativeChecks();
+    providerDispatchChecks();
     transportChecks();
     mutationPreflightChecks();
     joinAssistChecks();

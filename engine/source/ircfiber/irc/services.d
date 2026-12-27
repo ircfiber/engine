@@ -34,8 +34,8 @@
  *
  * What it deliberately does not do: interpret service text. Success is
  * never inferred from quiet time, a fence, an IRC ACK or unknown text.
- * Operation adapters (`ServicesOperation`, registered per action) parse the
- * collected frame and decide; until one is registered for an action the
+ * Operation adapters (`ServicesOperation`, registered per provider and action)
+ * parse the collected frame and decide; until one is registered for an action the
  * request is answered `unavailable`/`adapter_unavailable`. A `confirmed`
  * result from an adapter is downgraded to `unconfirmed` unless every frame
  * it ran completed between verified fences.
@@ -52,7 +52,7 @@ import vibe.data.json : Json;
 
 import ircfiber.models.irc_event : IRCRawEvent;
 import ircfiber.services.config : ServiceId, ServicesConfig, ServicesProvider, ServicePin,
-    SERVICE_COUNT, SERVICE_KEYS, SERVICE_DEFAULT_NICKS, isServiceTrusted, providerName;
+    SERVICE_COUNT, SERVICE_KEYS, SERVICE_DEFAULT_NICKS, isServiceInScope, isServiceTrusted, providerName;
 import ircfiber.services.protocol : ServicesRequest, ServicesResult, ServiceAction, ServiceStatus,
     ServicesKeys, serviceFor, isAuthentication, permitsUnauthenticated, enforceServiceWireLimit, isChannelModeration, token;
 import ircfiber.services.privacy : serviceTarget, sensitiveServiceMessage;
@@ -406,26 +406,50 @@ interface ServicesOperation {
     void run(ServicesTransaction txn);
 }
 
-private ServicesOperation[][ServiceAction] gServicesOperations;
+private ServicesOperation[ServicesProvider][ServiceAction] gServicesOperations;
+private alias LiveModerationOperation = void function(ServicesTransaction);
+private LiveModerationOperation[ServiceAction] gLiveModerationOperations;
 
-/// Adds an adapter for `action` (not `discover`, which is built in). Each
-/// services package has its own; the newest one which supports the observed
-/// version runs.
-void registerServicesOperation(ServiceAction action, ServicesOperation op) {
-    enforce(action != ServiceAction.discover, "discover is built into the transport");
+/// Installs the one adapter for an action in a services package. An adapter
+/// shared by packages must be registered explicitly for each one.
+void registerServicesOperation(ServicesProvider provider, ServiceAction action, ServicesOperation op) {
+    enforce(provider == ServicesProvider.anope || provider == ServicesProvider.atheme,
+        "services operation requires a concrete provider");
+    enforce(action != ServiceAction.discover && !isChannelModeration(action),
+        "action does not dispatch through a services provider");
     enforce(op !is null, "null services operation");
-    gServicesOperations[action] ~= op;
+    enforce(provider !in gServicesOperations.get(action, null), "duplicate services operation");
+    gServicesOperations[action][provider] = op;
+}
+
+/// Live moderation can work without a services endpoint. Its optional
+/// ChanServ route checks the acquired endpoint's grammar itself.
+package void registerLiveModerationOperation(ServiceAction action, LiveModerationOperation op) {
+    enforce(isChannelModeration(action) && op !is null, "invalid live moderation operation");
+    enforce(action !in gLiveModerationOperations, "duplicate live moderation operation");
+    gLiveModerationOperations[action] = op;
 }
 
 private ServicesOperation operationFor(ServiceAction action, const ref ServicesEndpoint endpoint) {
-    foreach_reverse (op; gServicesOperations.get(action, null))
-        if (op.supports(endpoint)) return op;
-    return null;
+    // The caller has resolved the approved WHOIS pin and VERSION evidence.
+    // A configured package name or a conventional nick isn't VERSION evidence.
+    ServicesProvider provider;
+    final switch (servicesFamily(endpoint.version_)) {
+        case ServicesFamily.anope20:
+        case ServicesFamily.anope21: provider = ServicesProvider.anope; break;
+        case ServicesFamily.atheme: provider = ServicesProvider.atheme; break;
+        case ServicesFamily.unknown: return null;
+    }
+    auto adapters = action in gServicesOperations;
+    if (adapters is null) return null;
+    auto op = (*adapters).get(provider, null);
+    return op !is null && op.supports(endpoint) ? op : null;
 }
 
 /// Removes every registered adapter (tests).
 void clearServicesOperations() {
     gServicesOperations = null;
+    gLiveModerationOperations = null;
 }
 
 // ── Transaction ────────────────────────────────────────────────────────────
@@ -504,6 +528,16 @@ final class ServicesTransaction {
     bool sameNick(string a, string b) { return transport.host.sameNick(a, b); }
     /// The connection is the Fiber-managed network.
     bool managed() { return transport.host.managedNetwork(); }
+    /// Whether moderation must resolve a configured services provider first.
+    /// Unpinned Auto retains ordinary live moderation without service authority.
+    ServicesProvider moderationProvider() {
+        const cfg = transport.host.servicesConfig();
+        if (cfg.provider != ServicesProvider.auto_) return cfg.provider;
+        if (!isServiceTrusted(cfg, ServiceId.chanServ)) return ServicesProvider.disabled;
+        // acquireChanServ reuses verified pins. Both halves of a review
+        // must bind the same endpoint, even when the first warmed the cache.
+        return ServicesProvider.auto_;
+    }
     /// Current own nick (personal HostServ/GLIST read-backs).
     string ownNick() { return transport.host.ownNick(); }
     /// Live own status prefixes on `channel` (roster, not configuration).
@@ -606,12 +640,9 @@ final class ServicesTransaction {
         transport.startFrame(this, ep, spec, done);
     }
 
-    /// Sends one ordinary, non-sensitive (read) frame to a secondary
-    /// service whose state the primary operation depends on. Allowed
-    /// edges only (`peerAllowed`): HostServ → NickServ (own vhost via INFO),
-    /// MemoServ → NickServ (selected recipient INFO for CHECK/CANCEL),
-    /// BotServ → ChanServ (STATUS/LEVELS/ACCESS policy) and ChanServ →
-    /// BotServ (assigned bot INFO for TOPIC). Peer locks never wait, so two
+    /// Sends one ordinary read frame to a secondary service whose identity
+    /// or state the primary operation depends on. Only the edges in
+    /// `peerAllowed` can be used. Peer locks never wait, so two
     /// transactions cannot deadlock. The peer's lock is taken for the rest
     /// of the transaction (manual lines to it are refused too) and its pin
     /// is revalidated like the primary's. A busy, untrusted, absent or
@@ -1425,8 +1456,8 @@ final class ServicesTransport {
     /// Channel authority is the live connection's own: services may be absent.
     private void admitModeration(ServicesRequest req, void delegate(ServicesResult) complete, string epoch,
             long capAt) {
-        auto operations = req.action in gServicesOperations;
-        if (operations is null)
+        auto operation = gLiveModerationOperations.get(req.action, null);
+        if (operation is null)
             return answerRequest(req, complete, epoch, ServiceStatus.unavailable, "adapter_unavailable");
         auto slot = &slots[MODERATION_SLOT];
         if (slot.txn !is null || activeCount() >= ServicesKeys.maxActivePerConnection)
@@ -1435,7 +1466,7 @@ final class ServicesTransport {
         txn.moderation = true;
         slot.txn = txn;
         host.markerChanged();
-        try (*operations)[$ - 1].run(txn);
+        try operation(txn);
         catch (Exception) txn.complete(ServiceStatus.unavailable, "adapter_error");
     }
 
@@ -2434,7 +2465,8 @@ final class ServicesTransport {
         });
     }
 
-    /// Opens an ordinary, nonsensitive frame on a secondary service.
+    /// Opens a read frame on a secondary service (most sensitive commands
+    /// are forbidden; a typed adapter may need a protected read).
     private void startPeerFrame(ServicesTransaction txn, ServiceId peer, ServiceFrameSpec spec,
             ServiceFrameDone done) {
         void refuse(string reason) {
@@ -2451,9 +2483,14 @@ final class ServicesTransport {
         if (spec.kind != ServiceFrameKind.ordinary || txn.ep.service == ServiceId.memoServ && spec.mutating)
             return refuse("peer_not_allowed");
         const cfg = host.servicesConfig();
-        foreach (b; spec.bodies)
-            if (sensitiveServiceMessage(SERVICE_DEFAULT_NICKS[peer], b, cfg))
+        foreach (b; spec.bodies) {
+            // Group INFO can contain private fields. Only the typed fan-out
+            // may read it across a peer lock; its adapter projects safe fields.
+            const groupInfo = peer == ServiceId.groupServ && txn.req.action == ServiceAction.memoSendGroup
+                && !spec.mutating && b == "INFO " ~ txn.req.params["group"].get!string;
+            if (!groupInfo && sensitiveServiceMessage(SERVICE_DEFAULT_NICKS[peer], b, cfg))
                 return refuse("peer_not_allowed");
+        }
         resolveService(txn, peer, (bool ok, string reason, ServicesEndpoint ep) {
             if (!ok) return refuse(reason);
             // HELP is decoded against this actual endpoint independently.
@@ -2984,6 +3021,7 @@ final class ServicesTransport {
         if (d.deadlineMs > capAt) d.deadlineMs = capAt;
         discovery = d;
         foreach (i; 0 .. SERVICE_COUNT) {
+            if (!isServiceInScope(cfg, cast(ServiceId) i)) continue;
             const nick = cfg.pins[i].nick.length ? cfg.pins[i].nick : SERVICE_DEFAULT_NICKS[i];
             // One closure frame per service: a delegate literal in the loop
             // body would share the loop's frame (and its last index).
@@ -3018,9 +3056,11 @@ final class ServicesTransport {
     private void discoveryProgress() {
         auto d = discovery;
         if (d is null || d.finished) return;
-        foreach (i; 0 .. SERVICE_COUNT) if (!d.whoisDone[i] || !d.versionDone[i]) return;
+        foreach (i; 0 .. SERVICE_COUNT)
+            if (isServiceInScope(d.cfg, cast(ServiceId) i) && (!d.whoisDone[i] || !d.versionDone[i])) return;
         auto services = Json.emptyObject;
         foreach (i; 0 .. SERVICE_COUNT) {
+            if (!isServiceInScope(d.cfg, cast(ServiceId) i)) continue;
             const w = d.whois[i];
             const pin = d.cfg.pins[i];
             const state = evaluatePin(w, pin, d.cfg.server);
@@ -3175,16 +3215,17 @@ bool isFenceReply(string text, out string token) @safe pure nothrow {
     return true;
 }
 
-/// Secondary-service edges a transaction may add (`frameOn`): HostServ →
-/// NickServ (own vhost INFO), MemoServ → NickServ (CHECK/CANCEL recipient
-/// identity), BotServ → ChanServ (channel policy) and ChanServ → BotServ
-/// (assigned bot INFO). A peer lock is
-/// taken without waiting — a busy peer refuses the frame at once — so two
+/// Secondary-service edges a transaction may add (`frameOn`). A peer lock
+/// is taken without waiting — a busy peer refuses the frame at once — so two
 /// transactions holding each other's primary can never wait on each other.
 bool peerAllowed(ServiceId primary, ServiceId peer, ServiceAction action) @safe pure nothrow @nogc {
     return (primary == ServiceId.hostServ && peer == ServiceId.nickServ)
         || (primary == ServiceId.memoServ && peer == ServiceId.nickServ
             && (action == ServiceAction.memoCheck || action == ServiceAction.memoCancel))
+        || (primary == ServiceId.groupServ && peer == ServiceId.memoServ && action == ServiceAction.groupInfo)
+        || (primary == ServiceId.memoServ && peer == ServiceId.groupServ && action == ServiceAction.memoSendGroup)
+        || (primary == ServiceId.memoServ && peer == ServiceId.chanServ
+            && (action == ServiceAction.memoOpsInfo || action == ServiceAction.memoSendOps))
         || (primary == ServiceId.botServ && peer == ServiceId.chanServ)
         || (primary == ServiceId.chanServ && peer == ServiceId.botServ);
 }
@@ -3292,6 +3333,7 @@ private ServiceId[] lineServiceTargetsOne(string line, const ServicesConfig cfg)
         case "HS": case "HOSTSERV": return [ServiceId.hostServ];
         case "OS": case "OPERSERV": return [ServiceId.operServ];
         case "GS": case "GLOBAL": return [ServiceId.global];
+        case "GROUPSERV": return [ServiceId.groupServ];
         default: return null;
     }
 }
@@ -3375,6 +3417,10 @@ private string[] requestSecrets(ServicesRequest r) {
     if (r.params.type != Json.Type.object) return out_;
     foreach (key; ["password", "code", "key"]) {
         auto v = r.params[key];
+        if (v.type == Json.Type.string && v.get!string.length) out_ ~= v.get!string;
+    }
+    if (r.action == ServiceAction.memoSendGroup || r.action == ServiceAction.memoSendOps) {
+        auto v = r.params["text"];
         if (v.type == Json.Type.string && v.get!string.length) out_ ~= v.get!string;
     }
     // A new email address is private until NickServ shows it back to the owner.
@@ -3550,7 +3596,7 @@ private final class LedgerRig {
 ServicesLedgerCheck[] servicesLegacyAuthChecks() {
     ServicesLedgerCheck[] results;
     void check(string name, bool passed) { results ~= ServicesLedgerCheck(name, passed); }
-    auto savedOps = gServicesOperations.dup;
+    auto savedOps = gServicesOperations;
     auto savedClassifier = gLegacyAuthTerminal;
     scope (exit) {
         gServicesOperations = savedOps;
@@ -3558,8 +3604,8 @@ ServicesLedgerCheck[] servicesLegacyAuthChecks() {
     }
     gServicesOperations = null;
     auto op = new LedgerOp;
-    registerServicesOperation(ServiceAction.accountIdentify, op);
-    registerServicesOperation(ServiceAction.accountInfo, op);
+    registerServicesOperation(ServicesProvider.anope, ServiceAction.accountIdentify, op);
+    registerServicesOperation(ServicesProvider.anope, ServiceAction.accountInfo, op);
     static bool passwordVerdict(string, string plain) @safe pure nothrow {
         return plain.length >= 8 && plain[0 .. 8] == "Password";
     }

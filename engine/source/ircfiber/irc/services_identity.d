@@ -50,14 +50,13 @@ import ircfiber.irc.services_grammar : AnopeGrammar, candidateAnopeGrammar, ANOP
 import ircfiber.irc.services_operation : HelpEvidence, readServicesActionHelp, servicesRevision,
     requireServicesRevision, verifyServicesTarget, putServiceCapability, serviceParam, HELP_LIMIT_21;
 static import ircfiber.irc.services_operation;
-import ircfiber.services.config : ServiceId;
+import ircfiber.services.config : ServiceId, ServicesProvider;
 import ircfiber.services.protocol : ServiceAction, ServiceStatus;
 
 // ── Registration ───────────────────────────────────────────────────────────
 
 /// Installs every account*, personal host* and memo* adapter.
 void registerIdentityServicesOperations() {
-    setLegacyAuthTerminalClassifier(&legacyAuthTerminal);
     reg(ServiceAction.accountInfo, &runAccountInfo);
     reg(ServiceAction.accountIdentify, &runAccountIdentify);
     reg(ServiceAction.accountRegister, &runAccountRegister);
@@ -98,7 +97,7 @@ void registerIdentityServicesOperations() {
 private alias Runner = void function(ServicesTransaction, AnopeGrammar);
 
 private void reg(ServiceAction action, Runner runner) {
-    registerServicesOperation(action, new IdentityOperation(runner));
+    registerServicesOperation(ServicesProvider.anope, action, new IdentityOperation(runner));
 }
 
 private final class IdentityOperation : ServicesOperation {

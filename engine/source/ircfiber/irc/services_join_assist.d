@@ -8,11 +8,12 @@ import vibe.data.json : Json;
 import ircfiber.irc.services : ServicesEndpoint, ServicesJoinRefusal, ServicesOperation,
     ServicesTransaction, ServicesWhois, ServiceEffect, ServiceFrame, ServiceFrameSpec,
     registerServicesOperation;
+import ircfiber.irc.services_atheme_join_assist : registerAthemeJoinAssistOperations;
 import ircfiber.irc.services_channel : resolveVerifiedChannelBot;
 import ircfiber.irc.services_grammar : AnopeGrammar, candidateAnopeGrammar;
 import ircfiber.irc.services_operation : HelpEvidence, frameComplete, putServiceCapability,
     readServicesActionHelp, requireServicesRevision, serviceParam, servicesRevision;
-import ircfiber.services.config : ServiceId;
+import ircfiber.services.config : ServiceId, ServicesProvider;
 import ircfiber.services.protocol : ServiceAction, ServiceStatus;
 
 private enum KEY_REPLY = "Key for channel \x02%s\x02 is \x02%s\x02.";
@@ -20,9 +21,11 @@ private enum NO_KEY = "Channel \x02%s\x02 has no key.";
 private enum UNBAN_REPLY = "You have been unbanned from \x02%s\x02.";
 
 void registerJoinAssistOperations() {
-    registerServicesOperation(ServiceAction.channelJoinAssist, new JoinAssistOperation);
-    registerServicesOperation(ServiceAction.channelJoinWithKey, new JoinAssistOperation);
-    registerServicesOperation(ServiceAction.channelUnbanSelf, new JoinAssistOperation);
+    enum provider = ServicesProvider.anope;
+    registerServicesOperation(provider, ServiceAction.channelJoinAssist, new JoinAssistOperation);
+    registerServicesOperation(provider, ServiceAction.channelJoinWithKey, new JoinAssistOperation);
+    registerServicesOperation(provider, ServiceAction.channelUnbanSelf, new JoinAssistOperation);
+    registerAthemeJoinAssistOperations();
 }
 
 /// The ordinary channel invite adapter hands its omitted-target form here.

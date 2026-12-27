@@ -1,6 +1,6 @@
 module ircfiber.irc.services_atheme_personal;
 
-import std.algorithm : any, canFind, endsWith, startsWith;
+import std.algorithm : any, canFind, endsWith, splitter, startsWith;
 import std.conv : to;
 import std.string : indexOf, strip;
 import std.uni : icmp;
@@ -8,7 +8,7 @@ import vibe.data.json : Json;
 
 import ircfiber.irc.services;
 import ircfiber.irc.services_atheme;
-import ircfiber.irc.services_identity : printfCapture, vhostMatches;
+import ircfiber.irc.services_identity : NickEq, printfCapture, vhostMatches;
 import ircfiber.irc.services_operation : putServiceCapability, requireServicesRevision, serviceParam,
     servicesRevision, verifyServicesTarget;
 import ircfiber.services.config : ServiceId, isValidServiceNick;
@@ -24,32 +24,54 @@ void registerAthemePersonalOperations() {
     registerAtheme(ServiceAction.memoSend, &sendMemo);
 }
 
-private void readHost(ServicesTransaction txn, void delegate(Json) done) {
+private struct HostProfile {
+    string assigned;
+    bool ownNickRegistered;
+}
+
+private bool hostProfile(const string[] lines, string account, string own, NickEq same, out HostProfile profile) {
+    if (lines.length < 2 || lines[$ - 1] != "*** End of Info ***") return false;
+    string[] caps;
+    if (printfCapture("Information on %s (account %s):", lines[0], [true, true], caps)) {
+        if (!same(caps[1], account)) return false;
+        profile.ownNickRegistered = same(caps[0], own);
+    } else {
+        string bound;
+        if (!athemeValue(lines[0], "Information on ", ":", bound) || !same(bound, account)) return false;
+    }
+
+    string aliasHost;
+    bool hostRow;
+    foreach (line; lines[1 .. $ - 1]) {
+        string value;
+        if (athemeRow(line, "vHost", value)) {
+            if (hostRow || !value.length) return false;
+            hostRow = true;
+            const suffix = value.indexOf(" (");
+            if (suffix >= 0) value = value[0 .. suffix];
+            if (value != "unassigned" && !value.startsWith("unassigned on ") && !value.startsWith("unassigned by "))
+                profile.assigned = value;
+        } else if (athemeRow(line, "vHostNick", value)) {
+            if (printfCapture("%s (on %s)", value, [true, true], caps) && same(caps[1], own)) {
+                if (aliasHost.length) return false;
+                aliasHost = caps[0];
+                profile.ownNickRegistered = true;
+            }
+        } else if (athemeRow(line, "Nicks", value) && !profile.ownNickRegistered) {
+            profile.ownNickRegistered = value.splitter(' ').any!(nick => same(nick, own));
+        }
+    }
+    if (aliasHost.length) profile.assigned = aliasHost;
+    return true;
+}
+
+private void readHost(ServicesTransaction txn, void delegate(Json, bool) done) {
     const account = txn.actor.account;
     const own = txn.ownNick;
     athemeFrame(txn, ServiceId.nickServ, "INFO " ~ account, false, (ServiceFrame f, string[] lines) {
-        string bound;
-        if (lines.length < 2 || lines[$ - 1] != "*** End of Info ***"
-                || (!athemeValue(lines[0], "Information on ", " (account " ~ account ~ "):", bound)
-                    && !athemeValue(lines[0], "Information on ", ":", bound))
-                || !txn.sameNick(bound, account)) return athemeFailed(txn, lines);
-        string assigned, aliasHost;
-        bool hostRow;
-        foreach (line; lines[1 .. $ - 1]) {
-            string value;
-            if (athemeRow(line, "vHost", value)) {
-                if (hostRow) { txn.complete(ServiceStatus.unconfirmed, "unrecognised_reply"); return; }
-                hostRow = true;
-                const suffix = value.indexOf(" (");
-                if (suffix >= 0) value = value[0 .. suffix];
-                if (!value.startsWith("unassigned")) assigned = value;
-            } else if (athemeRow(line, "vHostNick", value)) {
-                string[] caps;
-                if (printfCapture("%s (on %s)", value, [true, true], caps) && txn.sameNick(caps[1], own))
-                    aliasHost = caps[0];
-            }
-        }
-        if (aliasHost.length) assigned = aliasHost;
+        HostProfile profile;
+        if (!hostProfile(lines, account, own, &txn.sameNick, profile)) return athemeFailed(txn, lines);
+        const assigned = profile.assigned;
         txn.whois(own, (ServicesWhois w) {
             if (!w.complete || !w.present || !txn.sameNick(w.nick, own) || !txn.sameNick(w.account, account)) {
                 txn.complete(ServiceStatus.unconfirmed, "readback_unavailable");
@@ -57,7 +79,7 @@ private void readHost(ServicesTransaction txn, void delegate(Json) done) {
             }
             auto j = Json(["kind": Json("hostname"), "currentHost": Json(w.host), "vhostAssigned": Json(assigned.length != 0)]);
             if (assigned.length) j["assignedVhost"] = assigned;
-            done(j);
+            done(j, profile.ownNickRegistered);
         });
     });
 }
@@ -85,15 +107,20 @@ private void hostCommands(ServicesTransaction txn, void delegate(string[]) done)
 private void hostOperation(ServicesTransaction txn) {
     const a = txn.request.action;
     hostCommands(txn, (string[] commands) {
-        readHost(txn, (Json before) {
+        readHost(txn, (Json before, bool ownNickRegistered) {
             Json caps;
             const hasVhost = before["vhostAssigned"].get!bool;
             putServiceCapability(caps, ServiceAction.hostInfo, "allowed");
             foreach (mutation, command; [ServiceAction.hostRequest: "REQUEST", ServiceAction.hostOn: "ON", ServiceAction.hostOff: "OFF"]) {
-                const offered = commands.canFind(command);
-                putServiceCapability(caps, mutation, !offered ? "unsupported" : (mutation == ServiceAction.hostRequest || hasVhost)
-                    ? "allowed" : "denied", !offered ? "module_unavailable" : !hasVhost && mutation != ServiceAction.hostRequest
-                    ? "vhost_not_assigned" : "");
+                if (!commands.canFind(command))
+                    putServiceCapability(caps, mutation, "unsupported", "module_unavailable");
+                // Stock ON/OFF resolve the current IRC nickname before looking
+                // up its alias or the account's default vhost.
+                else if (mutation != ServiceAction.hostRequest && !ownNickRegistered)
+                    putServiceCapability(caps, mutation, "denied", "nick_not_in_account");
+                else if (mutation != ServiceAction.hostRequest && !hasVhost)
+                    putServiceCapability(caps, mutation, "denied", "vhost_not_assigned");
+                else putServiceCapability(caps, mutation, "allowed");
             }
             const revision = servicesRevision(txn, before);
             if (a == ServiceAction.hostInfo) { txn.complete(ServiceStatus.confirmed, "", before, revision, caps); return; }
@@ -120,15 +147,31 @@ private void hostOperation(ServicesTransaction txn) {
                 const suffix = a == ServiceAction.hostOn ? " is now activated." : " is now deactivated.";
                 if (replies.length != 1 || !athemeValue(replies[0], "Your vhost of ", suffix, match) || !vhostMatches(mask, match))
                     return athemeFailed(txn, replies);
-                readHost(txn, (Json after) {
+                readHost(txn, (Json after, bool stillRegistered) {
                     const active = vhostMatches(after["currentHost"].get!string, mask);
-                    const ok = active == (a == ServiceAction.hostOn);
+                    const ok = stillRegistered && after["vhostAssigned"].get!bool
+                        && vhostMatches(after["assignedVhost"].get!string, mask) && active == (a == ServiceAction.hostOn);
                     txn.complete(ok ? ServiceStatus.confirmed : ServiceStatus.unconfirmed, ok ? "" : "readback_mismatch",
                         after, servicesRevision(txn, after), caps);
                 });
             });
         });
     });
+}
+
+@("services atheme host profile: nick override requires a matching owned nickname")
+unittest {
+    NickEq same = (string a, string b) => icmp(a, b) == 0;
+    HostProfile profile;
+    const rows = ["Information on alice (account Alice):", "vHost      : unassigned.example",
+        "vHostNick  : ident@alias.example (on Ali)", "Nicks      : alice",
+        "Nicks      : ali other", "*** End of Info ***"];
+    assert(hostProfile(rows, "alice", "ali", same, profile) && profile.ownNickRegistered
+        && profile.assigned == "ident@alias.example");
+    assert(hostProfile(rows, "alice", "other", same, profile) && profile.ownNickRegistered
+        && profile.assigned == "unassigned.example");
+    assert(hostProfile(rows, "alice", "guest", same, profile) && !profile.ownNickRegistered);
+    assert(!hostProfile(rows, "bob", "alice", same, profile));
 }
 
 private struct Memo {

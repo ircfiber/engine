@@ -24,26 +24,26 @@ import std.uni : icmp, toLower;
 import vibe.data.json : Json;
 
 import ircfiber.irc.services : ChannelBanEntry, ServiceEffect, ServiceFrame, ServiceFrameKind, ServiceFrameSpec,
-    ServiceLiveFrame, ServiceLiveSpec, ServicesActorState, ServicesEndpoint, ServicesOperation, ServicesTransaction,
-    ServicesWhois, registerServicesOperation;
+    ServiceLiveFrame, ServiceLiveSpec, ServicesActorState, ServicesTransaction, ServicesWhois,
+    registerLiveModerationOperation;
+import ircfiber.irc.services_atheme_moderation : ModeChange, athemeQuietMask, moderationModeChanges, runAthemeModeration;
 import ircfiber.irc.services_channel : ModerationAccess, addModerationAkick, readModerationAccess,
     resolveVerifiedChannelBot;
-import ircfiber.irc.services_grammar : AnopeGrammar, candidateAnopeGrammar;
+import ircfiber.irc.services_grammar : AnopeGrammar, ServicesFamily, candidateAnopeGrammar, servicesFamily;
 import ircfiber.irc.services_operation : HelpEvidence, ServiceSyntaxSpec, putServiceCapability,
     readServicesActionHelp, readServicesCommandHelp, requireServicesRevision, revisionMatches, serviceParam,
     servicesRevision;
-import ircfiber.services.config : ServiceId;
+import ircfiber.services.config : ServiceId, ServicesProvider;
 import ircfiber.services.protocol : ServiceAction, ServiceStatus, accountIdentifier;
 
 void registerModerationOperations() {
     foreach (action; [ServiceAction.channelModerationReview, ServiceAction.channelModerationApply,
             ServiceAction.channelModerationList, ServiceAction.channelModerationRemove])
-        registerServicesOperation(action, new ModerationOperationAdapter);
+        registerLiveModerationOperation(action, &runModeration);
 }
 
-private final class ModerationOperationAdapter : ServicesOperation {
-    bool supports(const ref ServicesEndpoint endpoint) { return true; }
-    void run(ServicesTransaction txn) { (new ModerationRun(txn)).start(); }
+private void runModeration(ServicesTransaction txn) {
+    (new ModerationRun(txn)).start();
 }
 
 private enum BAN_SYNTAX = "channel [+expiry] {nick | mask} [reason]";
@@ -55,16 +55,6 @@ private immutable string[] NO_SERVICE = ["services_disabled", "untrusted_endpoin
 
 /// How a reviewed change reaches the server.
 private enum Route { none, live, service }
-
-/// One change in a MODE line.
-private struct ModeChange {
-    bool adding;
-    char mode;
-    string param;
-    /// Full source prefix.
-    string by;
-    bool afterBody;
-}
 
 private final class ModerationRun {
     private ServicesTransaction txn;
@@ -100,6 +90,32 @@ private final class ModerationRun {
 
     void start() {
         if (!txn.ownChannelStatus(channel, ownPrefixes)) return refuse("not_in_channel");
+        // A live operator can review all matching bans and quiets together.
+        // The gateway re-inspects the chosen row before an exact removal.
+        if (operation == "unban" && outranks(ownPrefixes, 'h')) return startLive();
+        const provider = txn.moderationProvider();
+        const nativeApply = param("nativeAtheme") == "true";
+        const person = nick.length && ["ban", "mute", "unban"].canFind(operation);
+        const quiet = param("gatewayExpiry") != "true" && athemeQuietMask(mask) && (operation == "unban"
+            || txn.request.action == ServiceAction.channelModerationList
+            || txn.request.action == ServiceAction.channelModerationRemove);
+        if ((person || quiet) && (provider == ServicesProvider.atheme || provider == ServicesProvider.auto_)) {
+            txn.acquireChanServ((bool ok, string reason) {
+                if (!ok) return unavailable(reason);
+                const family = servicesFamily(txn.endpoint.version_);
+                if (family == ServicesFamily.atheme) return runAthemeModeration(txn, &reserve);
+                if (provider != ServicesProvider.auto_ || family == ServicesFamily.unknown)
+                    return unavailable("version_unsupported");
+                if (nativeApply) return changed("provider_changed");
+                startLive();
+            });
+            return;
+        }
+        if (nativeApply) return changed("provider_changed");
+        startLive();
+    }
+
+    private void startLive() {
         generation = txn.capabilityGeneration();
         targetChanges = txn.targetChanges;
         switch (txn.request.action) {
@@ -456,29 +472,9 @@ private final class ModerationRun {
     }
 
     private ModeChange[] modeChanges(const ServiceEffect[] events) {
-        ModeChange[] result;
-        const lists = txn.isupport("CHANMODES").split(",");
-        const always = (lists.length > 0 ? lists[0] : "b") ~ (lists.length > 1 ? lists[1] : "k");
-        const onSet = lists.length > 2 ? lists[2] : "l";
         string status, symbols;
         statusModes(status, symbols);
-        foreach (ref e; events) {
-            if (e.command != "MODE" || e.params.length < 2 || !txn.sameNick(e.params[0], channel)) continue;
-            bool adding = true;
-            size_t next = 2;
-            foreach (c; e.params[1]) {
-                if (c == '+' || c == '-') { adding = c == '+'; continue; }
-                ModeChange m;
-                m.adding = adding;
-                m.mode = c;
-                m.by = e.prefix;
-                m.afterBody = e.afterBody;
-                if ((status.canFind(c) || always.canFind(c) || adding && onSet.canFind(c)) && next < e.params.length)
-                    m.param = e.params[next++];
-                result ~= m;
-            }
-        }
-        return result;
+        return moderationModeChanges(txn, channel, status, events);
     }
 
     private bool byActor(string prefix) { return txn.isOwnNick(nickOf(prefix)); }
@@ -558,6 +554,8 @@ private final class ModerationRun {
     // ── Ban and mute ──────────────────────────────────────────────────
 
     private void ban() {
+        if (operation == "mute" && param("durationSec") == "0") return refuse("invalid_duration");
+        if (param("durationSec") != "0" && param("reason").length) return refuse("invalid_reason");
         const subject = param("subject");
         const exact = subject == "account" ? accountMask : subject == "host" ? hostMask : mask;
         if (!exact.length) return refuse("subject_unavailable");
