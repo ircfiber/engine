@@ -898,6 +898,37 @@ private void handleAdmittedControlMessage(ref EngineContext ctx, ControlMessage 
     }
 }
 
+/// Success of a control-plane call is not a delivery. There is no fallback
+/// to ordinary chat, RAW, a reconnect queue, or a synthetic self-message.
+private void handleHumanCommand(ref EngineContext ctx, string networkId, const ref IRCCommand cmd) {
+    import ircfiber.agentbot.human : HumanReference, humanRoute, takeHuman;
+    import ircfiber.engine.human : humanEnabled, redeemHuman;
+    if (!humanEnabled()) return;
+    const nid = UUID(networkId);
+    const server = ctx.localServer.serverId;
+    const owner = ctx.connManager.getOwnerId(nid);
+    try {
+        HumanReference p;
+        const now = (Clock.currStdTime - 621_355_968_000_000_000L) / 10_000;
+        if (!takeHuman(ctx.redis.getDb(), server, networkId, owner, cmd, now, p)) return;
+        auto client = ctx.connManager.getClient(nid);
+        if (client is null || !client.humanReady(p)) return;
+        const text = redeemHuman(p);
+        if (!text.length || !humanRoute(ctx.redis.getDb(), server, cmd.label, p)) return;
+        if (ctx.connManager.getClient(nid) !is client || ctx.connManager.getOwnerId(nid) != owner) return;
+        client.sendHuman(p, text);
+    } catch (Exception) {
+        // No body, locator, upstream error, or controller response in logs.
+        logWarn("AgentBot human send could not be confirmed");
+    }
+}
+
+version (AgentBotHumanTest) {
+    void dispatchHumanFixture(ref EngineContext ctx, string networkId, IRCCommand cmd) {
+        handleNetworkCommand(ctx, networkId, cmd);
+    }
+}
+
 private void handleNetworkCommand(ref EngineContext ctx, string networkId, IRCCommand cmd) {
     import ircfiber.irc.connection : staleFiberMlsCommand;
     const nid = UUID(networkId);
@@ -980,6 +1011,9 @@ private void handleNetworkCommand(ref EngineContext ctx, string networkId, IRCCo
                 || cmd.bncPayload != client.getConnectionEpoch) return;
     }
     switch (cmd.cmd) {
+        case "agentbot_msg":
+            handleHumanCommand(ctx, networkId, cmd);
+            break;
         case "msg":
             if (cmd.label.length > 0) {
                 ctx.connManager.sendLabeledMessage(nid, cmd.target, cmd.text, cmd.label, cmd.tags);

@@ -31,6 +31,8 @@ import vibe.stream.operations : IOMode;
 import core.time : Duration, dur, msecs, seconds, minutes;
 
 import ircfiber.models.irc_event : IRCRawEvent;
+import ircfiber.agentbot.human : HumanReference;
+import ircfiber.engine.human : echoTag, matchesHumanEcho, recordHumanEcho;
 import ircfiber.models.network : NetworkConfig, BncServerEndpoint, SASLMechanism, TLSMode, normalizeChannelName, lastSeenBufferKey, sanitizeIdent, saslMechanismName;
 import ircfiber.default_network : DEFAULT_FIBER_HOST;
 import ircfiber.irc.routing_policy : RouteKind, RoutingPreferences, EffectiveRoutingPolicy, routeToken,
@@ -8027,6 +8029,9 @@ final class PersistentIRCClient {
         // was sent. Used to (a) suppress the duplicate when the labeled
         // echo arrives, and (b) TTL-stale entries that never got an echo.
         long[string]        pendingLabels;
+        // Deliberately not part of handoff state: an attach mints a new epoch.
+        private struct HumanEcho { HumanReference operation; long deadline; }
+        HumanEcho[string]   humanEchoes;
 
         // Per-channel latest/earliest msgid observed. Drives CHATHISTORY
         // pagination cursors and is updated on every PRIVMSG/NOTICE we see
@@ -9552,6 +9557,7 @@ final class PersistentIRCClient {
         userMetadata = null;
         inboundPartial = null;
         pendingLabels = null;
+        humanEchoes = null;
         resetHistorySocket();
         ownPrefix = ownHostmask = "";
         saslSucceeded = false;
@@ -14835,6 +14841,9 @@ private void processEvents() {
         if (lineFromBacklog)
             attachBacklogBytes -= cast(long)(rawBytes ? rawBytes : line.length + 2);
         auto event      = parseIRCLine(line);
+        if (humanEchoes.length && !lineFromBacklog && event.command == "PRIVMSG"
+                && event.prefix == getOwnPrefix && line.canFind(echoTag))
+            observeHumanEcho(line, event);
         event.network   = config.name;
         event.timestampMs = resolveTimestamp(event);
         processEvent(event);
@@ -16888,6 +16897,86 @@ private void processEvents() {
         // The marker is published by the drain, strictly, before the
         // transaction's first line leaves.
         drainServicesQueue();
+    }
+
+    version (AgentBotHumanTest) {
+        /// Connect only to the test process's loopback holder peer. The
+        /// normal command consumer, socket writer and inbound parser run.
+        void humanFixture(ushort port, string epoch, string account, string channel) {
+            connection = connectTCP("127.0.0.1", port);
+            holderConnId = "human-test";
+            state = ConnectionState.connected;
+            connectedAtMs = unixMsNow();
+            ownPrefix = sessionNick ~ "!user@fixture";
+            observedUpstreamHost = "irc.ircfiber.com";
+            observedUpstreamPort = 6697;
+            observedUpstreamTls = "tls";
+            connectionEpoch = epoch;
+            servicesAccount = account;
+            servicesAccountState = ServicesAccountState.account;
+            foreach (cap; ["message-tags", "account-tag", "echo-message"]) ackedCaps[cap] = true;
+            confirmedMembership[foldNick(channel)] = true;
+        }
+        void humanFixtureInput(string line) { processLine(line); }
+        void humanFixtureClose() { connection.close(); }
+    }
+
+    bool humanReady(const ref HumanReference p) {
+        if (!p.live(unixMsNow()) || p.epoch != getConnectionEpoch || ownerId.toString() != p.userId
+                || config.id.toString() != p.networkId || config.disabled || getStopping || !transportAlive
+                || config.host.toLower() != "irc.ircfiber.com" || config.port != 6697 || config.servicesProvisioningPending
+                || (config.tls != TLSMode.enabled && config.tls != TLSMode.required)
+                || getObservedUpstreamHost.toLower() != "irc.ircfiber.com" || getObservedUpstreamPort != 6697
+                || getObservedUpstreamTls != "tls" || casemapping() != "rfc1459" || !getOwnPrefix.length
+                || getServicesAccount != p.account || !hasCap("account-tag") || !hasCap("message-tags")
+                || !hasCap("echo-message") || metaDetachPending || relayRecoveryPending || attachBacklogBytes > 0)
+            return false;
+        if (p.kind == "handoff") return p.channel == "AgentBot";
+        return (p.kind == "answer" || p.kind == "post") && p.channel.length > 1 && p.channel[0] == '#'
+            && foldNick(p.channel) in confirmedMembership && channelIntentKey(p.channel) !in pendingPartIntent;
+    }
+
+    /// The preflight, controller and Redis may all yield. Admit exactly one
+    /// complete, budgeted PRIVMSG now, or none. Do not queue behind the pacer.
+    void sendHuman(HumanReference p, string text) {
+        import ircfiber.agentbot.human : humanBody, bodyDigest, humanMsgid;
+        if (!humanReady(p) || !humanBody(text) || bodyDigest(text) != p.textSha256
+                || ((p.reply.length || p.kind == "answer") && !humanMsgid(p.reply))
+                || text.length > linePayloadBudget(p.channel, "PRIVMSG") || carriesFiberMls(text)) return;
+        const now = unixMsNow();
+        if (humanEchoes.length >= 32) {
+            foreach (nonce; humanEchoes.keys)
+                if (humanEchoes[nonce].deadline <= now) humanEchoes.remove(nonce);
+            if (humanEchoes.length >= 32) return;
+        }
+        // The nonce is not an operation ID or a capability. Only the exact
+        // real self-echo on this same authenticated socket can redeem it.
+        const nonce = randomUUID().toString();
+        const wire = "@" ~ echoTag ~ "=" ~ nonce ~ (p.reply.length ? ";+reply=" ~ p.reply : "")
+            ~ " PRIVMSG " ~ p.channel ~ " :" ~ text;
+        if (noncriticalWriting || !noncriticalReadyNow(wire)) return;
+        noncriticalWriting = true;
+        scope(exit) noncriticalWriting = false;
+        humanEchoes[nonce] = HumanEcho(p, now + 30_000);
+        writeRaw(wire);
+        chargeUserFlood(now);
+        lastPacedWriteMs = now;
+        if (floodLimitFor(p.channel).valid()) {
+            const key = p.channel.toLower();
+            if (key !in chanFloodWindow) chanFloodWindow[key] = LineRateWindow.init;
+            chanFloodWindow[key].record(now);
+        }
+    }
+
+    private void observeHumanEcho(string line, ref IRCRawEvent event) {
+        const nonce = event.getTag(echoTag);
+        auto pending = nonce in humanEchoes;
+        if (!pending) return;
+        auto p = pending.operation;
+        if (pending.deadline <= unixMsNow() || p.epoch != getConnectionEpoch || p.account != getServicesAccount
+                || ownerId.toString() != p.userId || !matchesHumanEcho(p, line, event, getOwnPrefix)) return;
+        humanEchoes.remove(nonce);
+        recordHumanEcho(redis, p, event.getTag("msgid"));
     }
 
     /// A sensitive manual `msg`/`raw` the gateway kept out of the ordinary

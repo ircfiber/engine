@@ -213,16 +213,21 @@ public IRCRawEvent parseIRCLinePublic(string line, NetworkConfig config) {
             auto tagStr = line[1 .. space];
             line        = line[space + 1 .. $];
             auto tags = Json.emptyObject;
+            bool ambiguous;
             foreach (tag; tagStr.split(";")) {
                 if (tag.length == 0) continue;
-                auto eq = tag.indexOf("=");
-                if (eq > 0) {
-                    tags[tag[0 .. eq]] = unescapeTagValue(tag[eq + 1 .. $]);
-                } else {
-                    // Valueless tag — record as present with empty value.
-                    tags[tag] = "";
-                }
+                const eq = tag.indexOf("=");
+                const key = eq > 0 ? tag[0 .. eq] : tag;
+                if ((key == "account" || key == "msgid" || key == "+ircfiber.com/run"
+                        || key == "+reply" || key == "+draft/reply" || key == "batch") && key in tags)
+                    ambiguous = true;
+                tags[key] = eq > 0 ? unescapeTagValue(tag[eq + 1 .. $]) : "";
             }
+            // Keep ordinary chat last-value-wins. An explicit empty run
+            // also blocks AgentBot metadata inheritance from a batch opener.
+            if (ambiguous || ("+reply" in tags && "+draft/reply" in tags
+                    && tags["+reply"].get!string != tags["+draft/reply"].get!string))
+                tags["+ircfiber.com/run"] = "";
             event.tagsJson = tags.toString();
         } else {
             // Malformed tag block ("@" with no terminating space). Drop

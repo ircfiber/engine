@@ -1,5 +1,71 @@
 module ircfiber.irc.history_recovery;
 
+import ircfiber.models.irc_event : IRCRawEvent, validAgentRunTag;
+
+/// A multiline run hint may be on the opening BATCH or its first
+/// fragment. Later fragments may contradict it, but never introduce it.
+/// A conflict leaves ordinary chat intact, not a synthesized receipt.
+void mergeMultilineRunTags(ref IRCRawEvent first, ref const IRCRawEvent other) {
+    import std.algorithm : canFind;
+    import vibe.data.json : Json, parseJsonString;
+    enum key = "+ircfiber.com/run";
+    const opening = other.command == "BATCH";
+    if (!first.tagsJson.canFind("ircfiber.com") && !(opening && other.tagsJson.canFind("ircfiber.com")))
+        return;
+
+    if (!other.command.length) {
+        // A pre-upgrade checkpoint captured no opening envelope.
+        first.addTag(key, "");
+        return;
+    }
+    auto tags = parseJsonString(first.tagsJson);
+    auto incoming = parseJsonString(other.tagsJson);
+    static string tag(ref Json fields, string name) {
+        auto value = name in fields;
+        return value && value.type == Json.Type.string ? value.get!string : "";
+    }
+    static string reply(ref Json fields) {
+        return "+reply" in fields ? tag(fields, "+reply") : tag(fields, "+draft/reply");
+    }
+
+    const run = key in tags ? tag(tags, key) : opening ? tag(incoming, key) : "";
+    const account = tag(tags, "account");
+    const msgid = tag(tags, "msgid");
+    const parent = reply(tags);
+    const otherAccount = tag(incoming, "account");
+    const otherId = tag(incoming, "msgid");
+    const otherParent = reply(incoming);
+    bool conflict = !validAgentRunTag(run, first.command)
+        || (key in incoming && tag(incoming, key) != run)
+        || ("account" in incoming && "account" in tags && otherAccount != account)
+        || (otherParent.length && parent.length && parent != otherParent);
+
+    if (opening) {
+        const envelope = other.getParams();
+        const params = first.getParams();
+        // A server-prefixed batch can frame a user message, but cannot
+        // supply missing user identity. Only a matching sender can do so.
+        const sameSender = first.prefix.length && first.prefix == other.prefix;
+        conflict = conflict || envelope.length < 3 || !params.length || envelope[2] != params[0]
+            || (!sameSender && (other.prefix.canFind('!') || !account.length || !msgid.length))
+            || (!account.length && !otherAccount.length) || account == "*" || otherAccount == "*"
+            || (!msgid.length && !otherId.length) || (msgid.length && otherId.length && msgid != otherId);
+        if (!conflict) {
+            if (!account.length) tags["account"] = Json(otherAccount);
+            if (!msgid.length) tags["msgid"] = Json(otherId);
+            if (!parent.length && otherParent.length) tags["+reply"] = Json(otherParent);
+            tags[key] = Json(run);
+            first.tagsJson = tags.toString();
+        }
+    }
+    // Servers may assign separate msgids to the remaining fragments;
+    // never substitute them for the first message's id.
+    if (conflict && key in tags) {
+        tags[key] = Json("");
+        first.tagsJson = tags.toString();
+    }
+}
+
 
 /// Admission, not a claim that the server has supplied a complete page.
 enum HistoryRequestResult { sent, queued, unsupported, invalid }
@@ -16,11 +82,11 @@ mixin template HistoryRecoveryMixin() {
     import std.uuid : randomUUID;
     import vibe.data.json : Json, parseJsonString;
     import vibe.core.log : logWarn;
-    import ircfiber.models.irc_event : IRCRawEvent;
     import ircfiber.redis.protocol : RedisKeys;
     import ircfiber.engine.session_snapshot;
     import ircfiber.irc.chathistory : buildChathistoryLine, isoTimestampMs, parseIsoTimestampMs;
     import ircfiber.irc.parser : parseBatchOpen, parseBatchClose;
+    import ircfiber.irc.history_recovery : mergeMultilineRunTags;
 
     private struct ReplayContext {
         bool historical;
@@ -222,6 +288,9 @@ mixin template HistoryRecoveryMixin() {
             if (openBatches.length >= 256) { batchAncestryCompromised = true; return true; }
             OpenBatch batch;
             batch.type = type;
+            // Until the first fragment arrives, checkpoint the envelope
+            // in the same slot that will hold the assembled message.
+            if (type == "draft/multiline") batch.first = event;
             batch.parent = event.getTag("batch");
             batch.target = inherited.target.length ? inherited.target : target;
             batch.label = inherited.label;
@@ -318,11 +387,16 @@ mixin template HistoryRecoveryMixin() {
             quarantineBatch(event.getTag("batch"), "multiline_target");
             return true;
         }
-        if (batch.lines.length == 0) { batch.first = event; batch.cmd = event.command; }
-        else if (batch.cmd != event.command || batch.first.prefix != event.prefix
+        if (!batch.lines.length) {
+            mergeMultilineRunTags(event, batch.first);
+            batch.first = event;
+            batch.cmd = event.command;
+        } else if (batch.cmd != event.command || batch.first.prefix != event.prefix
             || batch.first.getParams()[0] != event.getParams()[0]) {
             quarantineBatch(event.getTag("batch"), "multiline_identity");
             return true;
+        } else {
+            mergeMultilineRunTags(batch.first, event);
         }
         batch.lines ~= event.text;
         batch.concat ~= event.hasTag("draft/multiline-concat");
@@ -856,7 +930,7 @@ mixin template HistoryRecoveryMixin() {
             saved.payloadBytes = batch.payloadBytes;
             saved.segments = batch.segments;
             saved.command = batch.cmd;
-            saved.firstEventJson = batch.lines.length ? historyFirstEventJson(batch.first) : "";
+            saved.firstEventJson = batch.first.command.length ? historyFirstEventJson(batch.first) : "";
             saved.lines = batch.lines.dup;
             saved.concat = batch.concat.dup;
             snapshot.openBatches ~= saved;
