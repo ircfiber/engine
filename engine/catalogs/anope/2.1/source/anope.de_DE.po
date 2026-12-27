@@ -2152,6 +2152,11 @@ msgstr "Die Verknüpfung für %s wurde hier bereits genehmigt."
 msgid "Approved. Now waiting for %s to agree."
 msgstr "Genehmigt. Warte jetzt darauf, dass %s zustimmt."
 
+#: modules/bridgeserv/linkdesk.cpp
+#, c-format
+msgid "Approved. Waiting for the relay to notify %s."
+msgstr "Genehmigt. Warte darauf, dass das Relay %s benachrichtigt."
+
 #: modules/bridgeserv/linkdesk.cpp:595
 #, c-format
 msgid "The relay is on: %s is linked with %s."
@@ -2256,6 +2261,10 @@ msgstr "Verknüpft einen Kanal mit einer Gruppe auf Signal oder einem Kanal auf 
 #: modules/bridgeserv/linkdesk.cpp:875
 msgid "PAIR gives you a code. A group admin on Signal, or somebody who manages the Discord server, uses it there within ten minutes. With IN, messages only come into IRC; with BOTH, messages from the channel are sent there too."
 msgstr "PAIR gibt dir einen Code. Ein Gruppenadministrator auf Signal oder jemand, der den Discord-Server verwaltet, verwendet ihn dort innerhalb von zehn Minuten. Mit IN werden Nachrichten nur in den IRC-Kanal übertragen; mit BOTH werden Nachrichten aus dem IRC-Kanal auch dorthin gesendet."
+
+#: modules/bridgeserv/linkdesk.cpp
+msgid "PAIR gives you a code valid for ten minutes. Any Signal group member can send /pair and the code to the relay privately or in the group. On Discord, a server manager uses /pair in the channel. With IN, messages only come into IRC; with BOTH, messages from the channel are sent there too."
+msgstr "PAIR gibt dir einen zehn Minuten lang gültigen Code. Jedes Mitglied der Signal-Gruppe kann /pair und den Code privat oder in der Gruppe an das Relay senden. Auf Discord verwendet ein Serververwalter /pair im Kanal. Mit IN werden Nachrichten nur an IRC übertragen; mit BOTH werden auch Nachrichten aus dem IRC-Kanal dorthin gesendet."
 
 #: modules/bridgeserv/linkdesk.cpp:881
 msgid "Then both sides are asked to agree. STATUS shows which group or channel used the code; check that it is the right one before you APPROVE it. Nothing is copied until both sides have agreed, and nothing that was written before."

@@ -2151,6 +2151,11 @@ msgstr "Ο σύνδεσμος για το %s έχει ήδη εγκριθεί 
 msgid "Approved. Now waiting for %s to agree."
 msgstr "Εγκρίθηκε. Τώρα αναμένεται η συγκατάθεση του %s."
 
+#: modules/bridgeserv/linkdesk.cpp
+#, c-format
+msgid "Approved. Waiting for the relay to notify %s."
+msgstr "Εγκρίθηκε. Αναμένεται ειδοποίηση της ομάδας %s από το bot αναμετάδοσης."
+
 #: modules/bridgeserv/linkdesk.cpp:595
 #, c-format
 msgid "The relay is on: %s is linked with %s."
@@ -2255,6 +2260,10 @@ msgstr "Συνδέει ένα κανάλι με μια ομάδα στο Signal 
 #: modules/bridgeserv/linkdesk.cpp:875
 msgid "PAIR gives you a code. A group admin on Signal, or somebody who manages the Discord server, uses it there within ten minutes. With IN, messages only come into IRC; with BOTH, messages from the channel are sent there too."
 msgstr "Η εντολή PAIR σάς δίνει έναν κωδικό. Ένας διαχειριστής ομάδας στο Signal ή κάποιος που διαχειρίζεται τον διακομιστή Discord τον χρησιμοποιεί εκεί μέσα σε δέκα λεπτά. Με την επιλογή IN, τα μηνύματα έρχονται μόνο στο IRC· με την επιλογή BOTH, τα μηνύματα από το κανάλι αποστέλλονται και εκεί."
+
+#: modules/bridgeserv/linkdesk.cpp
+msgid "PAIR gives you a code valid for ten minutes. Any Signal group member can send /pair and the code to the relay privately or in the group. On Discord, a server manager uses /pair in the channel. With IN, messages only come into IRC; with BOTH, messages from the channel are sent there too."
+msgstr "Το PAIR δίνει κωδικό για 10 λεπτά. Στο Signal κάθε μέλος μπορεί να στείλει /pair και τον κωδικό στο bot ιδιωτικά ή στην ομάδα. Στο Discord ο διαχειριστής του διακομιστή δίνει /pair στο κανάλι. Με IN τα μηνύματα πάνε μόνο προς IRC, με BOTH και από το κανάλι IRC."
 
 #: modules/bridgeserv/linkdesk.cpp:881
 msgid "Then both sides are asked to agree. STATUS shows which group or channel used the code; check that it is the right one before you APPROVE it. Nothing is copied until both sides have agreed, and nothing that was written before."
