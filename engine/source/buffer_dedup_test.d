@@ -262,6 +262,68 @@ void test_reply_and_reaction_history(RedisStorage redis, string owner) {
     }
 }
 
+void test_agent_run_history(RedisStorage redis, string owner) {
+    import ircfiber.irc.history_recovery : mergeMultilineRunTags;
+    import ircfiber.irc.parser : parseIRCLineNamed;
+
+    foreach (legacy; [false, true]) {
+        auto bm = new BufferManager(redis);
+        const nid = readableNetwork(owner);
+        scope (exit) cleanup(redis, nid);
+        IRCRawEvent parse(string line) { return parseIRCLineNamed(line, "TestNet", nid); }
+        void append(IRCRawEvent ev, long time) {
+            ev.timestampMs = time;
+            if (legacy) bm.appendIRCEvent(ev);
+            else bm.appendIRCEvent(ev, "engine1");
+        }
+        enum sender = " :agent!user@host ";
+        auto open = parse("@account=agent;msgid=m1;+reply=task;+ircfiber.com/run=42/ask/3"
+            ~ sender ~ "BATCH +b draft/multiline #chan");
+        auto first = parse("@batch=b" ~ sender ~ "PRIVMSG #chan :review");
+        auto message = first;
+        mergeMultilineRunTags(message, open);
+        auto next = parse("@batch=b;msgid=m2;account=agent" ~ sender ~ "PRIVMSG #chan :please");
+        mergeMultilineRunTags(message, next);
+        append(message, 1);
+        append(parse("@msgid=m3;account=agent;+ircfiber.com/run=42/step/1;+typing=active"
+            ~ sender ~ "TAGMSG #chan"), 2);
+        append(parse("@msgid=m4;account=agent;+ircfiber.com/run=42/step/2"
+            ~ sender ~ "PRIVMSG #chan :ordinary chat"), 3);
+        auto history = legacy ? bm.getRecent(nid, "#chan", 50)
+                              : bm.getRecent("engine1", nid, "#chan", 50);
+        check!("replay excludes live steps")(history.length == 2);
+        if (history.length == 2) {
+            const row = history[0];
+            check!("run hint, original target, account, msgid and reply survive history")(
+                "ar" in row && "a" in row && "m" in row && "rp" in row
+                && row["ar"].get!string == "42/ask/3" && row["a"].get!string == "agent"
+                && row["ch"].get!string == "#chan" && row["p"][0].get!string == "#chan"
+                && row["m"].get!string == "m1" && row["rp"].get!string == "task");
+            check!("forged step on PRIVMSG stays ordinary text")("ar" !in history[1]
+                && history[1]["x"].get!string == "ordinary chat");
+        }
+        foreach (bad; ["account=someone", "msgid=another", "+reply=elsewhere",
+                "+ircfiber.com/run=42/ask/2", "account=fake;account=agent",
+                "+ircfiber.com/run=1/done;+ircfiber.com/run=42/ask/3"]) {
+            auto fragment = parse("@batch=b;" ~ bad ~ sender ~ "PRIVMSG #chan :review");
+            mergeMultilineRunTags(fragment, open);
+            check!("conflicting opener and fragment do not manufacture a run")(
+                "ar" !in fragment.toCompactJson() && fragment.text == "review", bad);
+        }
+        foreach (wire; [" :other!user@host BATCH +b draft/multiline #chan",
+                         " :agent!user@host BATCH +b draft/multiline #else"]) {
+            auto forged = parse("@account=agent;msgid=m1;+ircfiber.com/run=42/done" ~ wire);
+            auto fragment = first;
+            mergeMultilineRunTags(fragment, forged);
+            check!("mismatched opener cannot lend identity")(!fragment.getTag("account").length
+                && !fragment.getTag("msgid").length && "ar" !in fragment.toCompactJson());
+        }
+        auto conflict = parse("@batch=b;account=someone" ~ sender ~ "PRIVMSG #chan :other");
+        mergeMultilineRunTags(message, conflict);
+        check!("later fragments can invalidate a run")("ar" !in message.toCompactJson());
+    }
+}
+
 /// The production forms differ only in transport metadata and extended JOIN.
 IRCRawEvent stateEvent(string nid, string command, bool historical,
         string msgid = "history-state", string time = "2026-11-10T22:00:00.123Z") {
@@ -663,6 +725,7 @@ int main() {
     test_distinct_events_are_not_collapsed(redis);
     test_clear_buffer_drops_both_dedup_spellings(redis);
     test_reply_and_reaction_history(redis, owner);
+    test_agent_run_history(redis, owner);
     test_state_replay_both_arrival_orders(redis, owner);
     test_state_identity_boundaries(redis);
     test_state_alias_provenance(redis);

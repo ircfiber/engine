@@ -258,6 +258,8 @@ private void runEngine(ref bool bootstrapped) {
     startEngineTask!"event-processor"({ startEventProcessor(ctx); });
     startEngineTask!"control-consumer"({ startControlConsumer(ctx); });
     startEngineTask!"command-consumers"({ startCommandConsumers(ctx); });
+    import ircfiber.engine.human : recoverHumanEchoes;
+    startEngineTask!"agentbot-receipts"({ recoverHumanEchoes(ctx.redis); });
     startEngineTask!"state-snapshotter"({ startStateSnapshotter(ctx); });
     startEngineTask!"daily-reachability-refresh"({ startDailyReachabilityRefresh(); });
 

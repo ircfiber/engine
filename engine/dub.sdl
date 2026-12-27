@@ -14,7 +14,7 @@ importPaths "source"
 // embedded by ircfiber.irc.services_grammar via string imports.
 stringImportPaths "catalogs"
 
-dependency "irc-fiber-common" path="../common" version="~>0.5.0"
+dependency "irc-fiber-common" path="../common" version="~>0.10.0"
 dependency "vibe-d" version="~>0.10.0"
 dependency "vibe-d:redis" version="~>0.10.0"
 dependency "vibe-d:mongodb" version="~>0.10.0"
@@ -115,6 +115,14 @@ configuration "pacer-test" {
     targetName "pacer-test"
     mainSourceFile "source/pacer_test.d"
     versions "VibeUseFibers"
+}
+
+configuration "agentbot-human-test" {
+    targetType "executable"
+    targetName "agentbot-human-test"
+    mainSourceFile "source/agentbot_human_test.d"
+    versions "VibeUseFibers" "AgentBotHumanTest"
+    excludedSourceFiles "source/app_engine.d"
 }
 
 configuration "consumer-test" {

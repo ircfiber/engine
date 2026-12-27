@@ -295,8 +295,20 @@ int run() {
     control.networkId = nid;
     control.channel = "#ctcp-control";
 
+    enum sender = " :agent!u@h ";
+    auto question = parseIRCLineNamed("@account=worker;msgid=question;+typing=active;+ircfiber.com/run=21/ask/1"
+        ~ sender ~ "PRIVMSG #ctcp-control :review", NETWORK_NAME, nid);
+    auto step = parseIRCLineNamed("@account=worker;msgid=progress;+typing=active;+ircfiber.com/run=21/step/2"
+        ~ sender ~ "TAGMSG #ctcp-control", NETWORK_NAME, nid);
+    auto standalone = parseIRCLineNamed("@+ircfiber.com/run=21/step/3"
+        ~ sender ~ "TAGMSG #ctcp-control", NETWORK_NAME, nid);
+    auto done = parseIRCLineNamed("@+typing=done" ~ sender ~ "TAGMSG #ctcp-control", NETWORK_NAME, nid);
+    auto past = parseIRCLineNamed("@batch=chathistory;+typing=active;+ircfiber.com/run=21/step/1"
+        ~ sender ~ "TAGMSG #ctcp-control", NETWORK_NAME, nid);
+
     // A committed control at the FIFO tail proves earlier events were drained.
-    foreach (ev; [versionReq, pingReply, malformed, control]) events.put(ev);
+    foreach (ev; [versionReq, pingReply, malformed, question, step, standalone, done, past, control])
+        events.put(ev);
 
     foreach (_; 0 .. 100) {
         if (anyContains(mongoPayloads(nid), control.id) && anyContains(published, control.id)) break;
@@ -318,13 +330,41 @@ int run() {
     checkDiagnostic("PING reply NOTICE", pingReply, "PING", pingToken, scrollback, mongo, stream);
     checkDiagnostic("malformed DCC request", malformed, "MALFORMED", dccAddr, scrollback, mongo, stream);
 
+    stderr.writeln("\n[agentbot] durable messages and transient activity");
+    foreach (rows; [published, scrollback, mongo, stream]) {
+        auto frames = rows.filter!(f => f.canFind(question.id)).array;
+        check!("question delivered exactly once")(frames.length == 1);
+        if (frames.length == 1) {
+            const row = parseJsonString(frames[0]);
+            check!("typing on ordinary chat is never projected")("typing" !in row);
+            check!("question retains identity with its untrusted run tag")(
+                "ar" in row && row["ar"].get!string == "21/ask/1"
+                && row["a"].get!string == "worker" && row["m"].get!string == "question"
+                && row["ch"].get!string == "#ctcp-control");
+        }
+        check!("upstream history cannot restart typing")(!anyContains(rows, past.id));
+    }
+    foreach (ev; [step, standalone, done]) {
+        auto frames = published.filter!(f => f.canFind(ev.id)).array;
+        check!("activity published live once")(frames.length == 1);
+        if (frames.length == 1) {
+            const row = parseJsonString(frames[0]);
+            if (ev.hasTag("+ircfiber.com/run"))
+                check!("live step preserved")("ar" in row && row["ar"].get!string == ev.getTag("+ircfiber.com/run"));
+            if (ev.hasTag("+typing"))
+                check!("typing preserved")("typing" in row && row["typing"].get!string == ev.getTag("+typing"));
+        }
+        check!("activity absent from all durable sinks")(!anyContains(scrollback, ev.id)
+            && !anyContains(mongo, ev.id) && !anyContains(stream, ev.id));
+    }
+
     stderr.writeln("\n[ctcp] eids");
     long[] eids;
     foreach (f; published) {
         auto j = parseJsonString(f);
         if (j["eid"].type == Json.Type.int_) eids ~= j["eid"].get!long;
     }
-    check!("every published event has a distinct eid")(eids.length == 4
+    check!("every published event has a distinct eid")(eids.length == 8
         && eids.count!(e => eids.count(e) > 1) == 0, eids.to!string);
 
     // Stop the listener (UNSUBSCRIBE + wait for its fiber), then remove

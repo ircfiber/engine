@@ -8,7 +8,7 @@ import vibe.core.log;
 
 import std.uuid : UUID, parseUUID;
 
-import ircfiber.models.irc_event : IRCRawEvent;
+import ircfiber.models.irc_event : IRCRawEvent, validAgentRunTag;
 import ircfiber.models.network : Network, NetworkConfig, normalizeChannelName,
     ircCaseMapping, ircCaseEquals;
 import ircfiber.engine.bootstrap : EngineContext;
@@ -659,6 +659,14 @@ private void processEvent(ref EngineContext ctx, ref IRCRawEvent event, string s
             return;
         }
         const historical = isHistorical(event);
+        // Typing and AgentBot progress are live signals, not history.
+        // Never resurrect them from upstream CHATHISTORY either.
+        const transientTag = event.command == "TAGMSG"
+            && (event.hasTag("+typing") || validAgentRunTag(event.getTag("+ircfiber.com/run"), event.command));
+        if (historical && transientTag) {
+            storageResolved = true;
+            return;
+        }
 
         // Internal identity changes refresh proof immediately, without
         // exposing a synthetic chat event or spending a history eid.
@@ -696,7 +704,7 @@ private void processEvent(ref EngineContext ctx, ref IRCRawEvent event, string s
         // Safe identity/epoch and capability invalidations for the
         // owner's browsers: live only, never scrollback, Mongo or
         // the user stream.
-        const bool publishOnly = event.command == "CHANNEL_LIST"
+        const bool publishOnly = transientTag || event.command == "CHANNEL_LIST"
             || event.command == "352" || event.command == "354"
             || event.command == "315"
             || event.command == "SERVICES_STATE"
