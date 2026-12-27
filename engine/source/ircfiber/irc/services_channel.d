@@ -382,6 +382,7 @@ private enum string M_RELAY_NO_BOT = "There is no relay bot assigned to \x02%s\x
 private enum string M_RELAY_CODE = "The code for \x02%s\x02 is \x02%s\x02. It works once, for %u minutes.";
 private enum string M_RELAY_ON = "The relay is on: \x02%s\x02 is linked with \x02%s\x02.";
 private enum string M_RELAY_APPROVED = "Approved. Now waiting for \x02%s\x02 to agree.";
+private enum string M_RELAY_NOTIFYING = "Approved. Waiting for the relay to notify \x02%s\x02.";
 private enum string M_RELAY_INTO_IRC = "The relay for \x02%s\x02 now only brings messages into IRC.";
 private enum string M_RELAY_ASKED =
     "Asked \x02%s\x02 to allow messages from \x02%s\x02. Nothing changes until someone there agrees.";
@@ -5198,7 +5199,8 @@ private AckRule[] relayRules(RelayChange change, bool both) {
     final switch (change) {
         case RelayChange.pair: r = [AckRule(M_RELAY_CODE, AckKind.accepted, "")]; break;
         case RelayChange.approve:
-            r = [AckRule(M_RELAY_ON, AckKind.accepted, ""), AckRule(M_RELAY_APPROVED, AckKind.accepted, "")];
+            r = [AckRule(M_RELAY_ON, AckKind.accepted, ""), AckRule(M_RELAY_APPROVED, AckKind.accepted, ""),
+                AckRule(M_RELAY_NOTIFYING, AckKind.accepted, "")];
             break;
         case RelayChange.direction: r = [AckRule(both ? M_RELAY_ASKED : M_RELAY_INTO_IRC, AckKind.accepted, "")]; break;
         case RelayChange.pause: r = [AckRule(M_RELAY_PAUSED, AckKind.accepted, "")]; break;
@@ -6663,6 +6665,7 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         ok("relay ack: every accepted reply",
             ack(RelayChange.approve, false, "The relay is on: \x02#c\x02 is linked with \x02Night Owls\x02.").state == "accepted"
             && ack(RelayChange.approve, false, "Approved. Now waiting for \x02Night Owls\x02 to agree.").state == "accepted"
+            && ack(RelayChange.approve, false, "Approved. Waiting for the relay to notify \x02Night Owls\x02.").state == "accepted"
             && ack(RelayChange.direction, false, "The relay for \x02#c\x02 now only brings messages into IRC.").state == "accepted"
             && ack(RelayChange.direction, true, "Asked \x02Night Owls\x02 to allow messages from \x02#c\x02. "
                 ~ "Nothing changes until someone there", "agrees.").state == "accepted"

@@ -513,6 +513,10 @@ msgstr "ON equivale in sostanza a LOGON e NEW combinati."
 msgid "PAIR gives you a code. A group admin on Signal, or somebody who manages the Discord server, uses it there within ten minutes. With IN, messages only come into IRC; with BOTH, messages from the channel are sent there too."
 msgstr "PAIR ti fornisce un codice. Un amministratore del gruppo su Signal, o una persona che gestisce il server Discord, deve usarlo lì entro dieci minuti. Con IN i messaggi arrivano soltanto su IRC; con BOTH anche i messaggi del canale vengono inviati lì."
 
+#: modules/bridgeserv/linkdesk.cpp
+msgid "PAIR gives you a code valid for ten minutes. Any Signal group member can send /pair and the code to the relay privately or in the group. On Discord, a server manager uses /pair in the channel. With IN, messages only come into IRC; with BOTH, messages from the channel are sent there too."
+msgstr "PAIR ti fornisce un codice valido per dieci minuti. Qualsiasi membro del gruppo Signal può inviare /pair e il codice al relay in privato o nel gruppo. Su Discord, chi gestisce il server usa /pair nel canale. Con IN i messaggi arrivano solo su IRC; con BOTH anche i messaggi del canale vengono inviati dall’altra parte."
+
 #: modules/operserv/os_noop.cpp
 msgid "SET kills all operators from the given server and prevents operators from opering up on the given server. REVOKE removes this restriction."
 msgstr "SET scollegherà tutti gli operatori dal server specificato, impedendogli di riottenere gradi da IRCOp. REVOKE rimuove questa restrizione."
@@ -2649,6 +2653,11 @@ msgstr "Approva il vhost richiesto da un utente"
 #, c-format
 msgid "Approved. Now waiting for %s to agree."
 msgstr "Approvato. Ora si attende il consenso di %s."
+
+#: modules/bridgeserv/linkdesk.cpp
+#, c-format
+msgid "Approved. Waiting for the relay to notify %s."
+msgstr "Approvato. Si attende che il relay avvisi %s."
 
 #: modules/nickserv/ns_drop.cpp
 msgid "As a Services Operator, you may drop any nick."
