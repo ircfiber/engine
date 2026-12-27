@@ -90,10 +90,13 @@ private final class ModerationRun {
 
     void start() {
         if (!txn.ownChannelStatus(channel, ownPrefixes)) return refuse("not_in_channel");
+        // A live operator can review all matching bans and quiets together.
+        // The gateway re-inspects the chosen row before an exact removal.
+        if (operation == "unban" && outranks(ownPrefixes, 'h')) return startLive();
         const provider = txn.moderationProvider();
         const nativeApply = param("nativeAtheme") == "true";
         const person = nick.length && ["ban", "mute", "unban"].canFind(operation);
-        const quiet = athemeQuietMask(mask) && (operation == "unban"
+        const quiet = param("gatewayExpiry") != "true" && athemeQuietMask(mask) && (operation == "unban"
             || txn.request.action == ServiceAction.channelModerationList
             || txn.request.action == ServiceAction.channelModerationRemove);
         if ((person || quiet) && (provider == ServicesProvider.atheme || provider == ServicesProvider.auto_)) {

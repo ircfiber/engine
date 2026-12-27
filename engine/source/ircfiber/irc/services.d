@@ -534,11 +534,8 @@ final class ServicesTransaction {
         const cfg = transport.host.servicesConfig();
         if (cfg.provider != ServicesProvider.auto_) return cfg.provider;
         if (!isServiceTrusted(cfg, ServiceId.chanServ)) return ServicesProvider.disabled;
-        const slot = &transport.slots[ServiceId.chanServ];
-        if (slot.pin == PinState.verified) {
-            const family = servicesFamily(slot.endpoint.version_);
-            if (family == ServicesFamily.anope20 || family == ServicesFamily.anope21) return ServicesProvider.anope;
-        }
+        // acquireChanServ reuses verified pins. Both halves of a review
+        // must bind the same endpoint, even when the first warmed the cache.
         return ServicesProvider.auto_;
     }
     /// Current own nick (personal HostServ/GLIST read-backs).

@@ -3142,6 +3142,46 @@ void moderationChecks() {
     }
 
     // ── list and exact removal ───────────────────────────────────────
+    {
+        auto n = ModerationNet.make();
+        n.r.host.managed = false;
+        n.r.host.cfg.provider = ServicesProvider.auto_;
+        n.bans = ["m:*!*@other.host op!o@h 1600000000"];
+        auto v = n.run(Review, `{"channel":"#c","operation":"mute","targetNick":"guest"}`);
+        auto a = n.run(Apply, `{"channel":"#c","operation":"mute","targetNick":"guest","subject":"host","durationSec":3600,"mask":"m:*!*@guest.host"}`, v.revision);
+        ok("an Auto mute reviewed before Anope discovery stays valid with the cached endpoint",
+            v.status == ServiceStatus.confirmed && a.status == ServiceStatus.confirmed
+            && n.sent("WHOIS ChanServ") == 1 && n.wrote("MODE #c +b m:*!*@guest.host"));
+    }
+    {
+        auto n = ModerationNet.make();
+        n.r.host.managed = false;
+        n.r.host.cfg.provider = ServicesProvider.atheme;
+        n.bans = ["*!*@bob.host op!o@h 1600000000", "R:Bobby op!o@h 1600000001",
+            "m:*!*@bob.host ChanServ 1600000002", "m:*!*@guest.host ChanServ 1600000003"];
+        auto v = n.run(Review, `{"channel":"#c","operation":"unban","targetNick":"bob"}`);
+        ok("Atheme nickname unban finds both ordinary bans and only this person's quiet",
+            v.status == ServiceStatus.confirmed && v.data["entries"].length == 3
+            && v.data["entries"][2]["mask"].get!string == "m:*!*@bob.host");
+    }
+    foreach (mask; ["mute:account:Bobby", "m:R:Bobby", "m:*!*@bob.host"]) {
+        auto n = ModerationNet.make();
+        n.r.host.managed = false;
+        n.r.host.cfg.provider = ServicesProvider.atheme;
+        n.bans = [mask ~ " op!o@h 1600000000"];
+        const row = `{"channel":"#c","mask":"` ~ mask ~ `","gatewayExpiry":true`;
+        auto v = n.run(List, row ~ "}");
+        const remove = row ~ `,"setBy":"op!o@h","setAt":1600000000}`;
+        n.bans[0] = mask ~ " op!o@h 1600000001";
+        auto replaced = n.run(Remove, remove, v.revision);
+        ok("a replacement is never expired for " ~ mask,
+            replaced.status == ServiceStatus.stale && n.sent("MODE #c -b") == 0);
+        n.bans[0] = mask ~ " op!o@h 1600000000";
+        auto a = n.run(Remove, remove, v.revision);
+        ok("gateway-owned expiry keeps exact live removal on Atheme for " ~ mask,
+            v.status == ServiceStatus.confirmed && a.status == ServiceStatus.confirmed
+            && n.wrote("MODE #c -b " ~ mask) && n.sent("PRIVMSG") == 0 && !n.bans.length);
+    }
     enum REMOVE = `{"channel":"#c","mask":"*!*@bob.host","setBy":"op!o@h","setAt":1600000000}`;
     enum FILTER = `{"channel":"#c","mask":"*!*@bob.host"}`;
     {
