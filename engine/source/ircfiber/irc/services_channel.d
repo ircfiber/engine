@@ -704,6 +704,7 @@ private struct ChannelSnapshot {
     bool statusFounder;
     bool statusSuper;
     bool statusNone;
+    string statusNick;
     string[2][] statusEntries;
     // LEVELS
     bool levelsRead;
@@ -966,18 +967,21 @@ private void parseStatus(AnopeGrammar g, const string[] seg, ref ChannelSnapshot
     else if (lineIs(g, M_STATUS_FOUNDER, seg[0], caps)) s.statusFounder = true;
     else if (lineIs(g, M_STATUS_NONE, seg[0], caps)) s.statusNone = true;
     else if (lineIs(g, M_STATUS_HEADER, seg[0], caps)) {
+        s.statusNick = caps[0].strip;
         // 2.1 LineWrapper splits replies longer than options:linelength at
         // the last space (dropping it), so long masks wrap these lines.
         size_t used;
         while (i + 1 < seg.length) {
-            if (matchAt(g, M_STATUS_MATCH, seg, i + 1, caps, used) && caps.length == 3) {
-                s.statusEntries ~= [caps[1].strip, caps[2].strip];
+            // A chained match can also fit the shorter template with the
+            // "(from entry ...)" clause captured as part of the mask.
+            if (matchAt(g, M_STATUS_MATCH_FROM, seg, i + 1, caps, used)) {
                 i += used;
-            } else if (matchAt(g, M_STATUS_MATCH_FROM, seg, i + 1, caps, used)) {
-                // Chained channel access: the privilege belongs to another
-                // channel's provider/levels; not evidence for this channel.
-                i += used;
-            } else break;
+                continue;
+            }
+            if (!matchAt(g, M_STATUS_MATCH, seg, i + 1, caps, used) || caps.length != 3
+                    || caps[0].strip != s.statusNick) break;
+            s.statusEntries ~= [caps[1].strip, caps[2].strip];
+            i += used;
         }
     } else { s.problems ~= "status_unrecognised"; return; }
     for (size_t k = i + 1; k < seg.length;) {
@@ -1333,6 +1337,8 @@ private struct Authority {
     bool[string] disabled;
     /// Providers of the actor's own entries ("?" = unproven).
     string[] actorProviders;
+    /// Gated self-STATUS corroborated by the complete local access list.
+    bool statusMatched;
     string[] actorTiers;
     string actorFlags;
     /// Flag letter → privilege (HELP FLAGS description ↔ HELP LEVELS DESC).
@@ -1382,15 +1388,20 @@ private Authority deriveAuthority(ServicesTransaction txn, const ref ChannelSnap
     // matches (masks included); without it only account entries count.
     AccessRow[] mine;
     if (s.statusRead && s.statusEntries.length) {
+        if (!txn.sameNick(s.statusNick, txn.ownNick())) return a;
+        a.statusMatched = !s.problems.length;
         foreach (se; s.statusEntries) {
             AccessRow r;
             r.mask = se[0];
             r.value = se[1];
-            foreach (e; s.entries) if (icmp(e.mask, se[0]) == 0) { r = e; break; }
-            if (!r.provider.length && isNumber(r.value)) r.provider = "access";
+            foreach (e; s.entries) if (icmp(e.mask, se[0]) == 0 && e.value == se[1]) { r = e; break; }
+            if (!r.provider.length) {
+                a.statusMatched = false;
+                if (!s.accessRead && isNumber(r.value)) r.provider = "access";
+            }
             mine ~= r;
         }
-    } else {
+    } else if (!s.statusNone && !s.statusNick.length) {
         foreach (e; s.entries) if (isAccountMask(e.mask) && txn.sameNick(e.mask, actor.account)) mine ~= e;
     }
     foreach (e; mine) {
@@ -1926,12 +1937,17 @@ private Cap accessWriteCap(const ref ChannelSnapshot s, const ref Authority a, s
     if (a.founder || a.superAdmin) return Cap("allowed", "");
     auto change = privState(a, "ACCESS_CHANGE");
     if (change.state == "denied") return change;
-    const requestable = channelCapRequestable(change);
+    // Anope gates STATUS on ACCESS_CHANGE or chanserv/auspex, but LEVELS
+    // usually requires founder access. A corroborated self-match can only
+    // justify asking ChanServ, never proving a privilege (auspex is read-only).
+    // Keep FLAGS on its separate per-letter evidence path.
+    if (!channelCapRequestable(change) && (provider == "flags" || a.levelsKnown || !a.statusMatched))
+        return change;
     if (provider == "flags") {
         // FLAGS skips the rank comparison when the actor's own highest entry
         // is a flags entry and checks each changed flag against the actor's
         // own privileges (cs_flags.cpp DoModify): flagChangeCap decides.
-        if (requestable && a.flagsMapped && a.actorProviders.length
+        if (a.flagsMapped && a.actorProviders.length
                 && a.actorProviders.all!(p => p == "flags"))
             return change.state == "allowed" ? Cap("allowed", "flags_subset", true)
                 : Cap("service_checked", "service_authorization_required", true);
@@ -1941,7 +1957,7 @@ private Cap accessWriteCap(const ref ChannelSnapshot s, const ref Authority a, s
     // configured privilege ranks/tier order, which a user cannot read. With
     // ACCESS_CHANGE evidence and a resolved own entry of this provider,
     // ChanServ's own rank/target checks decide the reviewed ADD/DEL.
-    if (requestable && a.actorProviders.canFind(provider))
+    if (a.actorProviders.canFind(provider))
         return Cap("service_checked", "service_authorization_required");
     return Cap("unknown", "rank_unverifiable");
 }
@@ -1960,12 +1976,10 @@ private Json accessCapabilities(const ref ChannelSnapshot s, const ref Authority
         : s.accessRead ? Cap("allowed", "") : Cap("unknown", "access_list_unavailable"));
     // Prefer a proven provider, then a service-checked one, then the
     // non-requestable states.
-    Cap best = Cap("unknown", "rank_unverifiable");
+    Cap best;
     foreach (p; ["xop", "access", "flags"]) {
-        auto c = accessWriteCap(s, a, p);
-        if (c.state == "allowed") { best = c; break; }
-        if (best.state == "service_checked") continue;
-        if (c.state == "service_checked" || c.state == "denied" || c.state == "unsupported") best = c;
+        best = preferCap(best, accessWriteCap(s, a, p));
+        if (best.state == "allowed") break;
     }
     putCap(caps, ServiceAction.channelAccessSet, best);
     putCap(caps, ServiceAction.channelAccessRemove, best);
@@ -6146,8 +6160,16 @@ void channelServicesChecks(void delegate(string name, bool cond) ok) {
         aop.actorTiers = ["AOP"];
         aop.allowed["TOPIC"] = true;
         ok("access: no ACCESS_CHANGE evidence stays unknown",
-            accessWriteCap(s, aop, "xop") == Cap("unknown", "rank_unverifiable")
-            && accessCapabilities(s, aop)["channelAccessSet"]["state"].get!string == "unknown");
+            accessWriteCap(s, aop, "xop") == Cap("unknown", "privilege_unverified")
+            && accessCapabilities(s, aop)["channelAccessSet"]["reasonCode"].get!string == "privilege_unverified");
+        aop.statusMatched = true;
+        ok("access: gated self-STATUS can only defer same-provider rank checks to ChanServ",
+            accessWriteCap(s, aop, "xop") == Cap("service_checked", "service_authorization_required")
+            && accessWriteCap(s, aop, "access").state == "unknown"
+            && accessWriteCap(s, aop, "flags").state == "unknown");
+        aop.levelsKnown = true;
+        ok("access: self-STATUS cannot override readable levels",
+            accessWriteCap(s, aop, "xop").state == "unknown");
         Authority unresolved;
         unresolved.identified = true;
         unresolved.actorProviders = ["?"];
