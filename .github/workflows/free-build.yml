@@ -1,0 +1,38 @@
+name: Build engine artifact
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve pinned common commit
+        id: common
+        run: |
+          entry=$(git ls-tree --format='%(objectmode) %(objecttype) %(objectname)' HEAD -- common)
+          [[ $entry == '160000 commit '* ]]
+          echo "sha=${entry##* }" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ircfiber/common
+          ref: ${{ steps.common.outputs.sha }}
+          path: common
+          persist-credentials: false
+      - name: Build artifact
+        run: |
+          test "$(git -C common rev-parse HEAD)" = "$(git rev-parse HEAD:common)"
+          bash scripts/build-artifact.sh engine "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: free-engine
+          path: out/engine.docker.tar
+          if-no-files-found: error
+          retention-days: 1
