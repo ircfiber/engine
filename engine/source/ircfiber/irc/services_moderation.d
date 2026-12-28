@@ -178,6 +178,8 @@ private final class ModerationRun {
         string mine, theirs;
         return txn.capabilityGeneration() == generation && txn.targetChanges == targetChanges
             && txn.ownChannelStatus(channel, mine) && (needs == '\0' || outranks(mine, needs))
+            // A demotion can leave us able to voice, but below this target.
+            && (operation != "rank" || mine == ownPrefixes || !param("modeChange").length)
             && (!nick.length || txn.channelMember(channel, nick, theirs) && lettersOf(theirs) == targetModes);
     }
 
@@ -504,24 +506,39 @@ private final class ModerationRun {
         txn.complete(ServiceStatus.confirmed, "", data);
     }
 
-    /// Grants the chosen status and takes only higher ones among o and h.
-    /// Lower prefixes, owner and founder stay as they are.
+    /// A signed change touches just one status. A replacement rank grants the
+    /// chosen status and takes only higher ones among o and h.
     private void rank() {
-        const chosen = param("rank");
-        enum LADDER = "ohv";
-        const at = chosen == "none" ? LADDER.length : LADDER.indexOf(chosen[0]);
-        // Without the full prefix run a hidden lower status could not be kept.
-        if (at > 0 && !txn.hasCapability("multi-prefix")) return unavailable("multi_prefix_required");
+        const change = param("modeChange");
         string add, remove_;
-        foreach (i, m; LADDER) {
-            if (i < at && targetModes.canFind(m)) remove_ ~= m;
-            else if (i == at && !targetModes.canFind(m)) add ~= m;
+        if (change.length) {
+            const held = targetModes.canFind(change[1]);
+            if (change[0] == '+' && !held) add = change[1 .. $];
+            if (change[0] == '-' && held) remove_ = change[1 .. $];
+        } else {
+            const chosen = param("rank");
+            enum LADDER = "ohv";
+            const at = chosen == "none" ? LADDER.length : LADDER.indexOf(chosen[0]);
+            // Without the full prefix run a hidden lower status could not be kept.
+            if (at > 0 && !txn.hasCapability("multi-prefix")) return unavailable("multi_prefix_required");
+            foreach (i, m; LADDER) {
+                if (i < at && targetModes.canFind(m)) remove_ ~= m;
+                else if (i == at && !targetModes.canFind(m)) add ~= m;
+            }
         }
         const count = add.length + remove_.length;
         if (!count) return refuse("already_set");
         const may = settableStatus();
-        foreach (m; add ~ remove_) if (!may.canFind(m)) return refuse("channel_operator_required");
-        if (remove_.length && !txn.isOwnNick(nick) && !mayRemoveStatus()) return refuse("target_outranks_actor");
+        const flags = change.length ? change[1 .. $] : add ~ remove_;
+        foreach (m; flags) if (!may.canFind(m)) return refuse("channel_operator_required");
+        if ((change.length || remove_.length) && !txn.isOwnNick(nick) && !mayRemoveStatus())
+            return refuse("target_outranks_actor");
+        if (change.length && add.length && targetModes.length && !txn.hasCapability("multi-prefix")) {
+            // NAMES may show only the highest status, in negotiated PREFIX order.
+            string modes, symbols;
+            statusModes(modes, symbols);
+            if (modes.indexOf(targetModes[0]) < modes.indexOf(add[0])) return unavailable("multi_prefix_required");
+        }
         const limit = txn.isupport("MODES");
         if (limit.length) {
             try if (count > limit.to!size_t) return unavailable("mode_limit");
@@ -529,10 +546,10 @@ private final class ModerationRun {
         }
         auto line = "MODE " ~ channel ~ " " ~ (add.length ? "+" ~ add : "") ~ (remove_.length ? "-" ~ remove_ : "");
         foreach (_; 0 .. count) line ~= " " ~ nick;
-        send(line, (add ~ remove_) == "v" ? 'h' : 'o', (ServiceLiveFrame f) {
+        send(line, flags == "v" ? 'h' : 'o', (ServiceLiveFrame f) {
             auto held = targetModes;
             size_t mine;
-            bool gone;
+            bool gone, conflict;
             foreach (ref e; f.events)
                 if (e.command == "KICK" ? e.params.length > 1 && txn.sameNick(e.params[1], nick)
                         : (e.command == "PART" || e.command == "QUIT" || e.command == "NICK")
@@ -540,12 +557,14 @@ private final class ModerationRun {
             foreach (ref m; modeChanges(f.events)) {
                 if (!txn.sameNick(m.param, nick) || !m.afterBody) continue;
                 if (byActor(m.by) && (m.adding ? add : remove_).canFind(m.mode)) ++mine;
+                else if (change.length) conflict = true;
                 held = without(held, m.mode) ~ (m.adding ? [m.mode].idup : "");
             }
             if (!mine) return noEffect(f);
-            bool exact = f.complete && !gone && mine == count;
-            foreach (m; targetModes ~ add ~ held)
-                if (held.canFind(m) != (!remove_.canFind(m) && (targetModes ~ add).canFind(m))) exact = false;
+            bool exact = f.complete && !gone && !conflict && mine == count;
+            const expected = targetModes ~ add;
+            foreach (m; expected ~ held)
+                if (held.canFind(m) != (!remove_.canFind(m) && expected.canFind(m))) exact = false;
             if (!exact) return unproven("partial_effect");
             done_(held);
         });

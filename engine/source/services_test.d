@@ -3301,6 +3301,105 @@ void moderationChecks() {
         ok("a half-op may only voice", str(v, "supportedModes") == "v");
     }
 
+    enum RANK_BOB = `{"channel":"#c","operation":"rank","targetNick":"bob"`;
+    ServicesResult changeMode(ModerationNet* n, string change, string revision = "") {
+        if (!revision.length) revision = n.run(Review, RANK_BOB ~ "}").revision;
+        return n.run(Apply, RANK_BOB ~ `,"modeChange":"` ~ change ~ `"}`, revision);
+    }
+    void checkModeChange(string prefixes, string change, string expected) {
+        auto n = ModerationNet.make(false, false, "~@");
+        n.r.host.roster["bob"] = prefixes;
+        n.r.host.tokens["MODES"] = "1";
+        auto a = changeMode(n, change);
+        const modes = str(a, "currentModes");
+        ok(change ~ " on " ~ prefixes ~ " changes only the requested status",
+            a.status == ServiceStatus.confirmed && n.sent("MODE ") == 1 && n.wrote("MODE #c " ~ change ~ " bob")
+            && modes.length == expected.length && !expected.any!(m => !modes.canFind(m)));
+    }
+    checkModeChange("~&%+", "+o", "qaohv");
+    checkModeChange("~&@%+", "-o", "qahv");
+    checkModeChange("~&@+", "+h", "qaohv");
+    checkModeChange("~&@%+", "-h", "qaov");
+    checkModeChange("~&@%", "+v", "qaohv");
+    checkModeChange("~@+", "-v", "qo");
+    foreach (change; ["+o", "-v"]) {
+        auto n = ModerationNet.make(false, false);
+        n.r.host.roster["bob"] = "@";
+        auto a = changeMode(n, change);
+        ok("already satisfied " ~ change ~ " never inverts", a.status == ServiceStatus.rejected
+            && a.reasonCode == "already_set" && n.sent("MODE ") == 0);
+    }
+    {
+        auto n = ModerationNet.make(false, false);
+        auto v = n.run(Review, RANK_BOB ~ "}");
+        n.r.host.roster["bob"] = "@";
+        auto a = changeMode(n, "+v", v.revision);
+        ok("another status changed since review, even though +v still fits",
+            a.status == ServiceStatus.stale && n.sent("MODE ") == 0);
+    }
+    foreach (change; ["+v", "-v"]) {
+        auto n = ModerationNet.make(false, false, "~@");
+        n.r.host.roster["bob"] = change == "+v" ? "&" : "&+";
+        auto v = n.run(Review, RANK_BOB ~ "}");
+        n.r.host.roster["me"] = "@";
+        auto a = changeMode(n, change, v.revision);
+        ok("an operator cannot apply " ~ change ~ " to an admin after losing owner",
+            a.status == ServiceStatus.rejected && a.reasonCode == "target_outranks_actor" && n.sent("MODE ") == 0);
+    }
+    {
+        auto n = ModerationNet.make(false, false, "~@");
+        n.r.host.roster["bob"] = "&";
+        auto v = n.run(Review, RANK_BOB ~ "}");
+        n.before = (string l) {
+            if (l == "WHOIS bob") n.r.host.roster["me"] = "@";
+            return false;
+        };
+        auto a = changeMode(n, "+v", v.revision);
+        ok("losing owner during apply fails the final hierarchy guard",
+            a.status == ServiceStatus.stale && n.sent("MODE ") == 0);
+    }
+    {
+        auto n = ModerationNet.make(false, false, "%");
+        auto a = changeMode(n, "+h");
+        ok("a half-op cannot grant half-op", a.status == ServiceStatus.rejected
+            && a.reasonCode == "channel_operator_required" && n.sent("MODE ") == 0);
+        a = changeMode(n, "+v");
+        ok("a half-op can grant voice", a.status == ServiceStatus.confirmed && n.wrote("MODE #c +v bob"));
+    }
+    {
+        auto n = ModerationNet.make(false, false);
+        n.r.host.tokens["PREFIX"] = "(ov)@+";
+        auto a = changeMode(n, "+h");
+        ok("unadvertised half-op is not settable", a.status == ServiceStatus.rejected
+            && a.reasonCode == "channel_operator_required" && n.sent("MODE ") == 0);
+        n.r.host.caps.remove("multi-prefix");
+        n.r.host.roster["bob"] = "@";
+        a = changeMode(n, "+v");
+        ok("an op prefix may hide voice", a.status == ServiceStatus.unavailable
+            && a.reasonCode == "multi_prefix_required" && n.sent("MODE ") == 0);
+        a = changeMode(n, "-o");
+        ok("the visible status can still be removed", a.status == ServiceStatus.confirmed
+            && n.sent("MODE ") == 1 && n.wrote("MODE #c -o bob"));
+        n.r.host.roster["bob"] = "+";
+        a = changeMode(n, "+o");
+        ok("voice cannot hide op", a.status == ServiceStatus.confirmed
+            && n.sent("MODE ") == 2 && n.wrote("MODE #c +o bob"));
+    }
+    foreach (echo; ["missing", "other actor", "other target", "reversed", "overlapping"]) {
+        auto n = ModerationNet.make(false, false);
+        n.before = (string l) {
+            if (l != "MODE #c +v bob") return false;
+            if (echo == "other actor" || echo == "overlapping") n.mode("mallory!m@h", "+v", "bob");
+            if (echo == "other target") n.mode("me!~u@me.host", "+v", "guest");
+            if (echo == "reversed" || echo == "overlapping") n.mode("me!~u@me.host", "+v", "bob");
+            if (echo == "reversed") n.mode("mallory!m@h", "-v", "bob");
+            return true;
+        };
+        auto a = changeMode(n, "+v");
+        ok(echo ~ " MODE echo is unconfirmed without retry", a.status == ServiceStatus.unconfirmed
+            && n.sent("MODE ") == 1 && n.wrote("MODE #c +v bob"));
+    }
+
     // ── list and exact removal ───────────────────────────────────────
     {
         auto n = ModerationNet.make();
