@@ -20,9 +20,11 @@
  *    `oper{}` block with `require_oper = no`. Such an account can still use
  *    HostServ and Global. The gate is only visible as `Access denied.`, so
  *    OperServ capabilities need a recognised HELP *and* a recognised read.
- *  - HELP is live-session metadata (help.cpp): `allowed` only says the
- *    command is usable now; it is rechecked immediately before every
- *    mutation, and the paced write repeats the capability-generation check.
+ *  - The server menu requests staff reads even for ordinary users. Require
+ *    positive HELP for the read itself: hideprivilegedcommands can make a
+ *    forbidden command look absent, and trying it creates an oper alert.
+ *    The actual reply still decides the result. Mutations also require
+ *    their own HELP and the paced write rechecks the live authority.
  *
  * Results are decoded with the source grammar of the two supported
  * baselines (upstream 2.0.20 and the managed 2.1 fork) and every shipped
@@ -57,7 +59,7 @@ import ircfiber.irc.services_grammar : AnopeGrammar, AnopeRelease, anopeRelease,
 import ircfiber.irc.services_operation : HelpEvidence, readServicesActionHelp, frameComplete, servicesRevision,
     putServiceCapability, serviceParam;
 import ircfiber.services.config : ServicesProvider;
-import ircfiber.services.protocol : ServiceAction, ServiceStatus;
+import ircfiber.services.protocol : ServiceAction, ServiceStatus, isMutation;
 
 /// Installs the staff adapters (operStats, akill*, hostWaiting/Activate/
 /// Reject, globalQueue/Send).
@@ -206,9 +208,9 @@ private final class StaffOperation : ServicesOperation {
             case ServiceAction.akillView: s.akillRead(true); break;
             case ServiceAction.akillAdd: s.akillAdd(); break;
             case ServiceAction.akillRemove: s.akillRemove(); break;
-            case ServiceAction.hostWaiting: s.hostWaiting(); break;
-            case ServiceAction.hostActivate: s.hostDecide(true); break;
-            case ServiceAction.hostReject: s.hostDecide(false); break;
+            case ServiceAction.hostWaiting:
+            case ServiceAction.hostActivate:
+            case ServiceAction.hostReject: s.hostRequests(); break;
             case ServiceAction.globalQueue: s.globalQueue(); break;
             case ServiceAction.globalSend: s.globalSend(); break;
             default: txn.complete(ServiceStatus.unavailable, "adapter_unavailable"); break;
@@ -265,9 +267,8 @@ private final class Staff {
     private AnopeGrammar g;
     private bool v21;
     private bool candidate;
-    /// Capability generation when the request started. Every mutation is
-    /// guarded by it at the paced write: an OPER/deOPER, login change, pin
-    /// or epoch change after our HELP revalidation stops the command.
+    /// An OPER/deOPER, login change, pin or epoch change after HELP must
+    /// stop even a queued read before it reaches the socket.
     private ulong reviewedGeneration;
     private Json caps;
 
@@ -338,7 +339,8 @@ private final class Staff {
     /// form. Exact baselines keep their single generic HELP request.
     private void akillHelp(void delegate(AkillHelp) next) {
         help(ServiceAction.akillView, (HelpEvidence view) {
-            if (!candidate || view.state == "unknown" || view.state == "denied") {
+            if (!requireUsable(view, AKILL_ACTIONS)) return;
+            if (!candidate) {
                 next(AkillHelp(view, view, view));
                 return;
             }
@@ -357,6 +359,10 @@ private final class Staff {
         cap(ServiceAction.akillRemove, combine(h.remove, r), capReason(h.remove, r));
     }
 
+    private bool authorityCurrent() {
+        return txn.live() && txn.capabilityGeneration() == reviewedGeneration;
+    }
+
     private void read(string[] bodies, void delegate(ServiceFrame) next) {
         if (!usable()) return;
         foreach (b; bodies)
@@ -367,6 +373,7 @@ private final class Staff {
         ServiceFrameSpec spec;
         spec.bodies = bodies;
         spec.kind = ServiceFrameKind.ordinary;
+        spec.preflight = &authorityCurrent;
         txn.frame(spec, next);
     }
 
@@ -385,21 +392,22 @@ private final class Staff {
         spec.kind = kind;
         spec.terminal = terminal;
         spec.mutating = true;
-        auto t = txn;
-        const reviewed = reviewedGeneration;
-        spec.preflight = () => t.live() && t.capabilityGeneration() == reviewed;
+        spec.preflight = &authorityCurrent;
         txn.frame(spec, next);
     }
 
-    /// Mutations need fresh HELP evidence that the command is usable now;
-    /// otherwise the reviewed capability no longer holds and nothing is sent.
-    private bool requireUsable(HelpEvidence h, ServiceAction a) {
+    /// A missing prerequisite blocks every control that needs it. Hidden
+    /// HELP is inconclusive, not proof of either permission or denial.
+    private bool requireUsable(HelpEvidence h, scope const(ServiceAction)[] affected...) {
         if (h.state == "allowed") return true;
-        if (!candidate && (a == ServiceAction.akillAdd || a == ServiceAction.akillRemove)) {
-            // Preserve the certified baseline's command-wide refusal.
-            foreach (related; AKILL_ACTIONS) cap(related, h.state, h.reasonCode);
-        } else cap(a, h.state, h.reasonCode);
-        finish(ServiceStatus.stale, "capabilities_changed");
+        string reason = h.reasonCode;
+        if (h.state == "denied")
+            reason = reason == "identification_required" ? "identify_required" : "permission_denied";
+        else if (reason.startsWith("help_"))
+            reason = "capability_unknown";
+        foreach (a; affected) cap(a, h.state, reason);
+        if (isMutation(action)) finish(ServiceStatus.stale, "capabilities_changed");
+        else finish(refusalStatus(reason), reason);
         return false;
     }
 
@@ -518,6 +526,7 @@ private final class Staff {
 
     void operStats() {
         help(ServiceAction.operStats, (HelpEvidence h) {
+            if (!requireUsable(h, ServiceAction.operStats)) return;
             read(["STATS", "STATS AKILL"], (ServiceFrame f) {
                 StatField[] fields;
                 const r = parseStats(f, fields);
@@ -923,8 +932,10 @@ private final class Staff {
 
     // ── HostServ request queue ────────────────────────────────────────
 
-    void hostWaiting() {
+    void hostRequests() {
         help(ServiceAction.hostWaiting, (HelpEvidence hw) {
+            if (!requireUsable(hw, ServiceAction.hostWaiting, ServiceAction.hostActivate, ServiceAction.hostReject)) return;
+            if (action != ServiceAction.hostWaiting) return hostDecide(action == ServiceAction.hostActivate);
             help(ServiceAction.hostActivate, (HelpEvidence ha) {
                 help(ServiceAction.hostReject, (HelpEvidence hr) {
                     read(["WAITING"], (ServiceFrame f) {
@@ -946,7 +957,7 @@ private final class Staff {
     /// Review: hostWaiting revision. Approval is not activation: the
     /// acknowledgement only says the request was approved (or rejected);
     /// whether the user's live host changed is that user's own evidence.
-    void hostDecide(bool activate) {
+    private void hostDecide(bool activate) {
         const nick = serviceParam(txn, "nick");
         const why = activate ? "" : serviceParam(txn, "reason").strip;
         const command = activate ? "ACTIVATE" : "REJECT";
@@ -1072,25 +1083,35 @@ private final class Staff {
                 auto view = queueData(null, true, false);
                 return finish(ServiceStatus.confirmed, "", view, servicesRevision(txn, view));
             }
-            help(ServiceAction.globalQueue, (HelpEvidence hq) {
-                read(["QUEUE LIST"], (ServiceFrame f) {
-                    string[] messages;
-                    const r = parseQueue(f, messages);
-                    cap(ServiceAction.globalQueue, combine(hq, r), capReason(hq, r));
-                    putSendCapability(hg, r, messages, hq);
-                    // Queue text is private: never echoed into details.
-                    if (r.kind != ReadKind.ok) return finishRead(r, f, false);
-                    auto view = queueData(messages, !messages.length, true);
-                    finish(ServiceStatus.confirmed, "", view, servicesRevision(txn, view));
-                });
+            readGlobalQueue(hg, (string[] messages) {
+                auto view = queueData(messages, !messages.length, true);
+                finish(ServiceStatus.confirmed, "", view, servicesRevision(txn, view));
             });
         });
     }
 
-    private void putSendCapability(HelpEvidence hg, ReadResult queue, const string[] messages,
-            HelpEvidence hq = HelpEvidence.init) {
+    /// QUEUE and GLOBAL have distinct permissions, including on pinned 2.1.
+    /// Both discovery and the final pre-send check need permission to list.
+    private void readGlobalQueue(HelpEvidence hg, void delegate(string[]) next) {
+        help(ServiceAction.globalQueue, (HelpEvidence hq) {
+            if (!requireUsable(hq, ServiceAction.globalQueue, ServiceAction.globalSend)) return;
+            read(["QUEUE LIST"], (ServiceFrame f) {
+                string[] messages;
+                const r = parseQueue(f, messages);
+                cap(ServiceAction.globalQueue, combine(hq, r), capReason(hq, r));
+                putSendCapability(hg, r, messages);
+                if (r.kind != ReadKind.ok) {
+                    if (action == ServiceAction.globalSend) return finish(ServiceStatus.stale, "queue_unverified");
+                    // Queue text is private: never echoed into details.
+                    return finishRead(r, f, false);
+                }
+                next(messages);
+            });
+        });
+    }
+
+    private void putSendCapability(HelpEvidence hg, ReadResult queue, const string[] messages) {
         if (hg.state != "allowed") cap(ServiceAction.globalSend, hg.state, hg.reasonCode);
-        else if (candidate && hq.state != "allowed") cap(ServiceAction.globalSend, hq.state, hq.reasonCode);
         else if (queue.kind != ReadKind.ok) cap(ServiceAction.globalSend, "unknown", "queue_unverified");
         else if (messages.length) cap(ServiceAction.globalSend, "denied", "global_queue_nonempty");
         else cap(ServiceAction.globalSend, "allowed");
@@ -1120,32 +1141,14 @@ private final class Staff {
                 if (!requireRevision(view, view)) return;
                 return sendGlobal(text);
             }
-            if (candidate) {
-                help(ServiceAction.globalQueue, (HelpEvidence hq) {
-                    readQueueForSend(text, hg, hq);
-                });
-            } else readQueueForSend(text, hg, HelpEvidence.init);
-        });
-    }
-
-    private void readQueueForSend(string text, HelpEvidence hg, HelpEvidence hq) {
-        read(["QUEUE LIST"], (ServiceFrame f) {
-            string[] messages;
-            const r = parseQueue(f, messages);
-            if (candidate) cap(ServiceAction.globalQueue, combine(hq, r), capReason(hq, r));
-            else cap(ServiceAction.globalQueue, r.kind == ReadKind.ok ? "allowed"
-                : r.kind == ReadKind.refused ? refusalState(r.reason) : "unknown", r.reason);
-            putSendCapability(hg, r, messages, hq);
-            if (r.kind != ReadKind.ok)
-                return finish(ServiceStatus.stale, "queue_unverified");
-            if (candidate && !requireUsable(hq, ServiceAction.globalSend)) return;
-            auto view = queueData(messages, !messages.length, true);
-            if (!requireRevision(view, view)) return;
-            // Never clear or send another queue; a single message is
-            // only sent over a queue we just saw empty.
-            if (messages.length)
-                return finish(ServiceStatus.rejected, "queue_conflict", view, servicesRevision(txn, view));
-            sendGlobal(text);
+            readGlobalQueue(hg, (string[] messages) {
+                auto view = queueData(messages, !messages.length, true);
+                if (!requireRevision(view, view)) return;
+                // A single message is only sent over a queue we just saw empty.
+                if (messages.length)
+                    return finish(ServiceStatus.rejected, "queue_conflict", view, servicesRevision(txn, view));
+                sendGlobal(text);
+            });
         });
     }
 
@@ -2056,14 +2059,13 @@ version (ServicesWireHarness) {
             r.anope.reply("HELP QUEUE", helpOk("QUEUE LIST [message]", "global/queue"));
             r.anope.reply("QUEUE LIST", ["You have no messages queued."]);
             auto q = r.run(ServiceAction.globalQueue, `{}`);
-            ok("staff: candidate GLOBAL syntax alone cannot authorize sending over an incompatible QUEUE",
-                answered(q, ServiceStatus.confirmed) && q.data["empty"].get!bool
+            ok("staff: incompatible candidate QUEUE syntax stops discovery before QUEUE LIST",
+                answered(q, ServiceStatus.unavailable, "adapter_unavailable") && !r.anope.bodies.canFind("QUEUE LIST")
                 && capState(q, "globalQueue") == "unsupported" && capState(q, "globalSend") == "unsupported");
-            auto blocked = r.run(ServiceAction.globalSend, `{"text":"Never broadcast this"}`, q.revision);
-            ok("staff: a candidate direct GLOBAL with incompatible QUEUE HELP never broadcasts or changes the queue",
+            auto blocked = r.run(ServiceAction.globalSend, `{"text":"Never broadcast this"}`, "rev");
+            ok("staff: a candidate direct GLOBAL with incompatible QUEUE HELP never lists, broadcasts or changes the queue",
                 answered(blocked, ServiceStatus.stale, "capabilities_changed")
-                && !r.anope.bodies.any!(b => b.startsWith("GLOBAL ") || b == "GLOBAL"
-                    || b.startsWith("QUEUE ADD") || b.startsWith("QUEUE DEL") || b.startsWith("QUEUE CLEAR")));
+                && !r.anope.bodies.any!(b => b.startsWith("GLOBAL ") || b == "GLOBAL" || b.startsWith("QUEUE ")));
             r.anope.reply("HELP QUEUE", helpOk("QUEUE LIST", "global/queue"));
             auto compatible = r.run(ServiceAction.globalQueue, `{}`);
             ok("staff: candidate separate compatible GLOBAL and QUEUE syntax plus empty state enables sending",
@@ -2118,10 +2120,11 @@ version (ServicesWireHarness) {
         //    HostServ still works (both by Anope's own answers) ─────────
         {
             auto r = StaffRig.make(STAFF_V21);
-            foreach (b; ["HELP STATS", "STATS", "STATS AKILL"]) r.anope.reply(b, ["Access denied."]);
+            r.anope.reply("HELP STATS", ["Access denied."]);
             auto res = r.run(ServiceAction.operStats, `{}`);
-            ok("staff: OperServ opersonly Access denied is a native denial, capability denied",
-                answered(res, ServiceStatus.rejected, "permission_denied") && capState(res, "operStats") == "denied");
+            ok("staff: OperServ opersonly denial stops both STATS reads",
+                answered(res, ServiceStatus.rejected, "permission_denied") && capState(res, "operStats") == "denied"
+                && !r.anope.bodies.any!(b => b.startsWith("STATS")));
             r.anope.reply("HELP WAITING", helpOk("WAITING", "hostserv/set"));
             r.anope.reply("HELP ACTIVATE", helpOk("ACTIVATE nick", "hostserv/set"));
             r.anope.reply("HELP REJECT", helpOk("REJECT nick [reason]", "hostserv/set"));
@@ -2136,17 +2139,49 @@ version (ServicesWireHarness) {
                 && capState(w, "hostActivate") == "allowed" && capState(w, "hostReject") == "allowed");
         }
 
+        // Menu opens on a network with hideprivilegedcommands enabled.
+        {
+            auto r = StaffRig.make(STAFF_V21);
+            r.anope.reply("HELP WAITING", helpHidden("WAITING"));
+            r.anope.reply("HELP ACTIVATE", helpOk("ACTIVATE nick", "hostserv/set"));
+            r.anope.reply("HELP GLOBAL", helpOk("GLOBAL [message]", "global/global"));
+            r.anope.reply("HELP QUEUE", helpHidden("QUEUE"));
+            foreach (i; 0 .. 2) {
+                auto w = r.run(ServiceAction.hostWaiting, `{}`);
+                auto q = r.run(ServiceAction.globalQueue, `{}`);
+                ok("staff: repeated discovery never tries hidden WAITING or QUEUE LIST",
+                    answered(w, ServiceStatus.unavailable, "capability_unknown")
+                    && answered(q, ServiceStatus.unavailable, "capability_unknown")
+                    && capState(w, "hostWaiting") == "unknown" && capState(w, "hostActivate") == "unknown"
+                    && capState(w, "hostReject") == "unknown" && capState(q, "globalQueue") == "unknown"
+                    && capState(q, "globalSend") == "unknown" && !r.anope.bodies.canFind("WAITING")
+                    && !r.anope.bodies.canFind("QUEUE LIST"));
+            }
+            auto a = r.run(ServiceAction.hostActivate, `{"nick":"alice"}`, "rev");
+            auto s = r.run(ServiceAction.globalSend, `{"text":"Do not send"}`, "rev");
+            ok("staff: direct decisions and broadcasts cannot bypass hidden queue permissions",
+                answered(a, ServiceStatus.stale, "capabilities_changed")
+                && answered(s, ServiceStatus.stale, "capabilities_changed")
+                && r.anope.bodies.all!(b => b.startsWith("HELP ")));
+        }
+
         // ── require_oper = yes staff without +o on HostServ ───────────
         {
             auto r = StaffRig.make(STAFF_V21);
             r.anope.reply("HELP WAITING", helpCannot("WAITING", "hostserv/set"));
             r.anope.reply("HELP ACTIVATE", helpCannot("ACTIVATE nick", "hostserv/set"));
             r.anope.reply("HELP REJECT", helpCannot("REJECT nick [reason]", "hostserv/set"));
-            r.anope.reply("WAITING", ["Access denied."]);
             auto w = r.run(ServiceAction.hostWaiting, `{}`);
-            ok("staff: require_oper=yes without +o is denied by HELP and by the read",
+            ok("staff: require_oper=yes without +o stops at HELP WAITING",
                 answered(w, ServiceStatus.rejected, "permission_denied") && capState(w, "hostWaiting") == "denied"
-                && capState(w, "hostActivate") == "denied");
+                && capState(w, "hostActivate") == "denied" && !r.anope.bodies.canFind("WAITING"));
+            r.anope.reply("HELP GLOBAL", helpOk("GLOBAL [message]", "global/global"));
+            r.anope.reply("HELP QUEUE", helpCannot("QUEUE LIST", "global/queue"));
+            auto q = r.run(ServiceAction.globalQueue, `{}`);
+            ok("staff: GLOBAL permission cannot substitute for denied QUEUE permission",
+                answered(q, ServiceStatus.rejected, "permission_denied") && capState(q, "globalSend") == "denied"
+                && capState(q, "globalQueue") == "denied" && !r.anope.bodies.canFind("QUEUE LIST"));
+            r.anope.reply("HELP WAITING", helpOk("WAITING", "hostserv/set"));
             auto a = r.run(ServiceAction.hostActivate, `{"nick":"alice"}`, "rev");
             ok("staff: a crafted ACTIVATE without usable HELP never reaches HostServ",
                 answered(a, ServiceStatus.stale, "capabilities_changed") && !r.anope.bodies.canFind("ACTIVATE alice"));
@@ -2156,11 +2191,10 @@ version (ServicesWireHarness) {
         {
             auto r = StaffRig.make(STAFF_V21);
             r.anope.reply("HELP AKILL", helpHidden("AKILL"));
-            r.anope.reply("AKILL VIEW", ["Access denied."]);
             auto res = r.run(ServiceAction.akillList, `{}`);
-            ok("staff: +o alone is not services authority (hidden HELP, Access denied)",
-                answered(res, ServiceStatus.rejected, "permission_denied") && capState(res, "akillAdd") == "denied"
-                && capState(res, "akillRemove") == "denied");
+            ok("staff: +o alone is not services authority; hidden HELP stops AKILL VIEW",
+                answered(res, ServiceStatus.unavailable, "capability_unknown") && capState(res, "akillAdd") == "unknown"
+                && capState(res, "akillRemove") == "unknown" && !r.anope.bodies.canFind("AKILL VIEW"));
             auto add = r.run(ServiceAction.akillAdd,
                 `{"mask":"*@198.51.100.9","expirySeconds":3600,"reason":"drone","broadMaskConfirmed":false}`, "rev");
             ok("staff: a crafted AKILL ADD from an ordinary oper sends no ADD",
