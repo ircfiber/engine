@@ -1,13 +1,20 @@
 name: Build engine artifact
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: engine-${{ github.event_name == 'push' && 'main' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: github.event.repository.visibility == 'public' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -31,6 +38,7 @@ jobs:
           test "$(git -C common rev-parse HEAD)" = "$(git rev-parse HEAD:common)"
           bash scripts/build-artifact.sh engine "$GITHUB_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: free-engine
           path: out/engine.docker.tar
