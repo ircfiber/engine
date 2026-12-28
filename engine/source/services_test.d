@@ -1176,6 +1176,56 @@ void fingerprintChecks() {
             r.last.status == ServiceStatus.confirmed && countBody(r, "HELP ACCESS") == before + 1);
     }
     {
+        // Non-founders can pass STATUS while LEVELS LIST is founder-only.
+        // Exercise the real read, HELP intersection and mutation preflight.
+        string[] status = ["Access for me on #c:", "me matches access entry acct, which has privilege 10."];
+        string[] accessReply(string service, string body) {
+            if (body == "INFO #c") return ["Information about channel #c:", "Founder: other"];
+            if (body == "STATUS #c") return status;
+            if (body == "LEVELS #c LIST") return ["Access denied."];
+            if (body == "ACCESS #c LIST * ALL")
+                return ["Access list for #c:", "Number  Level  Mask", "1       10     acct",
+                    "2       3      bob", "End of access list"];
+            if (body == "HELP ACCESS")
+                return channelReply(service, body) ~ ["Syntax: ACCESS channel DEL {mask | entry-num | list}"];
+            return channelReply(service, body);
+        }
+        auto r = Rig.make();
+        size_t cursor;
+        r.run(r.request(ServiceAction.channelAccessList, `{"channel":"#c"}`));
+        answer(r, cursor, &accessReply);
+        ok("matching self-STATUS with hidden LEVELS defers numeric edits to ChanServ without granting access",
+            r.last.status == ServiceStatus.confirmed
+            && r.last.data["providerCapabilities"]["access"]["state"].get!string == "service_checked"
+            && r.last.capabilities["channelAccessSet"]["state"].get!string == "service_checked"
+            && r.last.capabilities["channelAccessRemove"]["state"].get!string == "service_checked"
+            && r.last.data["actorPrivileges"].length == 0);
+        auto removal = r.request(ServiceAction.channelAccessRemove,
+            `{"channel":"#c","account":"bob","provider":"access","value":""}`);
+        removal.expectedRevision = r.last.revision;
+        status = ["Access denied."];
+        r.run(removal);
+        answer(r, cursor, &accessReply);
+        ok("a fresh STATUS denial blocks the reviewed removal before dispatch",
+            r.last.status == ServiceStatus.rejected && countBody(r, "ACCESS #c DEL bob") == 0);
+        foreach (lines; [
+            ["Access for me on #c:", "me matches access entry acct, which has privilege 9."],
+            ["Access for other on #c:", "other matches access entry acct, which has privilege 10."],
+            ["Access for me on #c:", "me matches access entry acct (from entry #else), which has privilege 10."],
+            ["me has no access on #c."],
+            ["Unknown command STATUS. Type /msg ChanServ HELP for help."]
+        ]) {
+            status = lines;
+            r.run(r.request(ServiceAction.channelAccessList, `{"channel":"#c"}`));
+            answer(r, cursor, &accessReply);
+            ok("unmatched STATUS cannot authorize numeric access: " ~ lines[$ - 1],
+                r.last.status == ServiceStatus.confirmed
+                && r.last.data["providerCapabilities"]["access"]["reasonCode"].get!string == "privilege_unverified"
+                && !requestable(r.last.capabilities, ServiceAction.channelAccessSet)
+                && !requestable(r.last.capabilities, ServiceAction.channelAccessRemove));
+        }
+    }
+    {
         allProof = false;
         scope (exit) allProof = true;
         auto r = Rig.make();
