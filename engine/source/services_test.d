@@ -1225,8 +1225,14 @@ void fingerprintChecks() {
         string state = "not linked";
         string code, room, approvedHere;
         bool notifying;
+        string approvalReply = "Approved. Waiting for the relay to notify \x02Night Owls\x02.";
         string statusForm = "STATUS";
-        string pairReply;
+        string groupArg;
+        string network = "Signal", direction = "both ways";
+        string[2][] groups;
+        bool requested;
+        string pairReply, directionReply;
+        void delegate() afterBoth;
         string[] rows(string header, string[2][] values) {
             string[] lines = [header];
             foreach (v; values) lines ~= "\x02" ~ v[0] ~ "\x02: " ~ v[1];
@@ -1244,13 +1250,17 @@ void fingerprintChecks() {
             }
             if (body == "HELP RELAY") return ["Syntax: \x02RELAY \x1Fchannel\x1F PAIR [IN | BOTH]\x02",
                 "        \x02RELAY \x1Fchannel\x1F APPROVE\x02", "        \x02RELAY \x1Fchannel\x1F " ~ statusForm ~ "\x02",
-                "        \x02RELAY \x1Fchannel\x1F DIRECTION {IN | BOTH}\x02", "        \x02RELAY \x1Fchannel\x1F PAUSE\x02",
-                "        \x02RELAY \x1Fchannel\x1F RESUME\x02", "        \x02RELAY \x1Fchannel\x1F DISCONNECT\x02", " ",
+                "        \x02RELAY \x1Fchannel\x1F DIRECTION {IN | BOTH}\x02",
+                "        \x02RELAY \x1Fchannel\x1F PAUSE" ~ groupArg ~ "\x02",
+                "        \x02RELAY \x1Fchannel\x1F RESUME" ~ groupArg ~ "\x02",
+                "        \x02RELAY \x1Fchannel\x1F DISCONNECT" ~ groupArg ~ "\x02", " ",
                 "Links this channel with a Signal group."];
             if (body == "RELAY #c STATUS") {
-                string[2][] values = [["Bot", bot], ["Network", "Signal"], ["Connection", "connected"], ["State", state]];
+                string[2][] values = [["Bot", bot], ["Network", network], ["Connection", "connected"], ["State", state]];
+                values ~= groups;
                 if (room.length) values ~= ["Linked to", room];
-                if (state != "not linked") values ~= ["Direction", "both ways"];
+                if (state != "not linked") values ~= ["Direction", direction];
+                if (requested) values ~= ["Asked for", "both ways"];
                 values ~= ["Replies", "available"];
                 if (approvedHere.length) values ~= ["Approved here by", approvedHere];
                 if (notifying) values ~= ["Approved there by", "Kit"];
@@ -1266,10 +1276,19 @@ void fingerprintChecks() {
             }
             if (body == "RELAY #c APPROVE") {
                 approvedHere = "acct";
-                if (notifying)
-                    return ["Approved. Waiting for the relay to notify \x02Night Owls\x02."];
+                if (notifying) return [approvalReply];
                 state = "on";
                 return ["The relay is on: \x02#c\x02 is linked with \x02Night Owls\x02."];
+            }
+            if (body == "RELAY #c DIRECTION BOTH") {
+                requested = true;
+                if (afterBoth !is null) afterBoth();
+                return [directionReply];
+            }
+            if (body == "RELAY #c DIRECTION IN") {
+                requested = false;
+                direction = "into IRC only";
+                return [directionReply];
             }
             return ["Unknown command " ~ body ~ ". Type /msg BotServ HELP for help."];
         }
@@ -1338,7 +1357,125 @@ void fingerprintChecks() {
             r.last.status == ServiceStatus.confirmed && r.last.data["state"].get!string == "on"
             && countBody(r, "RELAY #c APPROVE") == 2);
 
+        groupArg = " [group ID]";
+        statusForm = "STATUS" ~ groupArg;
+        state = "waiting for approval";
+        approvedHere = null;
+        approvalReply = "Approved. Checking Signal membership.";
+        drive(ServiceAction.relayStatus, CHANNEL);
+        drive(ServiceAction.relayApprove, CHANNEL, r.last.revision);
+        ok("relay wire: Signal can check membership without activating the link",
+            r.last.status == ServiceStatus.confirmed && r.last.data["state"].get!string == "approval"
+            && r.last.data["approvedHere"].get!string == "acct"
+            && r.last.data["signalDirectionTarget"].type == Json.Type.undefined);
+
         notifying = false;
+        state = "on";
+        direction = "into IRC only";
+        enum INBOUND = `{"channel":"#c","direction":"in"}`;
+        string privateAck(string token) {
+            return "A Signal group member can privately send /direction both " ~ token
+                ~ " to the relay. Nothing changes until then.";
+        }
+        void ask(string reply, void delegate() after = null) {
+            requested = false;
+            drive(ServiceAction.relayStatus, CHANNEL);
+            directionReply = reply;
+            afterBoth = after;
+            drive(ServiceAction.relayDirection, BOTH, r.last.revision);
+        }
+        bool noTarget() { return r.last.data["signalDirectionTarget"].type == Json.Type.undefined; }
+        foreach (token; ["0123cdef", "0123cdef@#C"]) {
+            ask(privateAck(token));
+            ok("relay wire: confirmed private request stays inbound until consent: " ~ token,
+                r.last.status == ServiceStatus.confirmed && r.last.data["direction"].get!string == "in"
+                && r.last.data["requestedDirection"].get!string == "both"
+                && r.last.data["signalDirectionTarget"].get!string == token && !r.last.details.length);
+            const pending = r.last.revision;
+            drive(ServiceAction.relayStatus, CHANNEL);
+            ok("relay wire: the private target is not persisted or part of the revision",
+                r.last.status == ServiceStatus.confirmed && r.last.revision == pending && noTarget());
+            directionReply = "The relay for \x02#c\x02 now only brings messages into IRC.";
+            drive(ServiceAction.relayDirection, INBOUND, pending);
+            ok("relay wire: IN cancels a pending Signal request",
+                r.last.status == ServiceStatus.confirmed && r.last.data["direction"].get!string == "in"
+                && r.last.data["requestedDirection"].type == Json.Type.undefined && noTarget());
+        }
+        foreach (token; ["0123cde", "0123CDEF", "0123cdef@#cat", "0123cdef@#x", "0123cdef:device"]) {
+            ask(privateAck(token));
+            ok("relay wire: an invalid or foreign target cannot confirm a request: " ~ token,
+                r.last.status == ServiceStatus.unconfirmed && r.last.reasonCode == "observed_without_ack"
+                && noTarget() && !r.last.details.length);
+        }
+        directionReply = privateAck("0123cdef");
+        drive(ServiceAction.relayDirection, INBOUND, r.last.revision);
+        ok("relay wire: a private BOTH reply cannot acknowledge IN",
+            r.last.status == ServiceStatus.unconfirmed && noTarget());
+        ask(approvalReply);
+        ok("relay wire: a membership check cannot acknowledge BOTH",
+            r.last.status == ServiceStatus.unconfirmed && noTarget());
+
+        ask(privateAck("0123cdef"), { room = "Night Owls Annex"; });
+        ok("relay wire: a different room's pending request is not this write",
+            r.last.status == ServiceStatus.unconfirmed && r.last.reasonCode == "readback_mismatch" && noTarget());
+        room = "Night Owls";
+        ask(privateAck("0123cdef"), { bot = "AnotherRelay"; });
+        ok("relay wire: a different relay's pending request is not this write",
+            r.last.status == ServiceStatus.unconfirmed && noTarget());
+        bot = "SignalRelay";
+        ask(privateAck("0123cdef"), { direction = "unknown"; });
+        ok("relay wire: Asked for is not enough when the effective direction is unknown",
+            r.last.status == ServiceStatus.unconfirmed && noTarget());
+        direction = "into IRC only";
+        ask(privateAck("0123cdef"), { requested = false; });
+        ok("relay wire: a private reply alone proves nothing",
+            r.last.status == ServiceStatus.unconfirmed && noTarget());
+        const beforeRequest = r.last.revision;
+        requested = true;
+        const writes = countBody(r, "RELAY #c DIRECTION BOTH");
+        drive(ServiceAction.relayDirection, BOTH, beforeRequest);
+        ok("relay wire: a stale review cannot claim another user's pending request",
+            r.last.status == ServiceStatus.stale && r.last.data["requestedDirection"].get!string == "both"
+            && noTarget() && countBody(r, "RELAY #c DIRECTION BOTH") == writes);
+        ask(privateAck("0123cdef"), { requested = false; direction = "both ways"; });
+        ok("relay wire: consent arriving before readback needs no private instruction",
+            r.last.status == ServiceStatus.confirmed && r.last.data["direction"].get!string == "both" && noTarget());
+
+        direction = "into IRC only";
+        room = "Group 0123cdef: Night Owls";
+        ask("Multiple Signal groups are inbound only.", { requested = false; });
+        ok("relay wire: a room name is not a group row; a concurrent shared-link refusal is recognized",
+            r.last.status == ServiceStatus.rejected && r.last.reasonCode == "multiple_signal_groups"
+            && requestable(r.last.capabilities, ServiceAction.relayDirection) && noTarget());
+        groups = [["Group 0123cdef", room], ["Group abcdef01", "Book Club"]];
+        drive(ServiceAction.relayStatus, CHANNEL);
+        auto cap = r.last.capabilities["relayDirection"];
+        ok("relay wire: shared Signal STATUS disables direction only",
+            r.last.status == ServiceStatus.confirmed && cap["state"].get!string == "unsupported"
+            && cap["reasonCode"].get!string == "multiple_signal_groups"
+            && requestable(r.last.capabilities, ServiceAction.relayStatus));
+        const sent = countBody(r, "RELAY #c DIRECTION BOTH");
+        drive(ServiceAction.relayDirection, BOTH, r.last.revision);
+        ok("relay wire: a known shared Signal link never sends BOTH",
+            r.last.status == ServiceStatus.rejected && r.last.reasonCode == "multiple_signal_groups"
+            && countBody(r, "RELAY #c DIRECTION BOTH") == sent);
+
+        groups = null;
+        network = "Discord";
+        bot = "DiscordRelay";
+        room = "Night Owls";
+        ask(privateAck("0123cdef"));
+        ok("relay wire: Discord cannot use a Signal acknowledgement",
+            r.last.status == ServiceStatus.unconfirmed && noTarget());
+        ask("Asked \x02Night Owls\x02 to allow messages from \x02#c\x02. Nothing changes until someone there agrees.");
+        ok("relay wire: Discord still confirms the original request without exposing a Signal target",
+            r.last.status == ServiceStatus.confirmed && r.last.data["requestedDirection"].get!string == "both"
+            && noTarget());
+
+        network = "Signal";
+        bot = "SignalRelay";
+        requested = false;
+        direction = "both ways";
         state = "not linked";
         room = approvedHere = null;
         drive(ServiceAction.relayStatus, CHANNEL);

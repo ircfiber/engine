@@ -171,7 +171,9 @@ ServiceSyntaxSpec[] servicesSyntax(ServiceAction action, bool v21, string provid
         case ServiceAction.botSay: return [syntax("SAY", "channel text")];
         case ServiceAction.botAct: return [syntax("ACT", "channel text")];
         // Our own Anope 2.1 module: upstream's catalogs have none of these forms.
-        case ServiceAction.relayStatus: return relaySyntax(v21, "STATUS");
+        case ServiceAction.relayStatus:
+            return v21 ? [syntax("RELAY", "channel STATUS", ServiceSyntaxKind.literal),
+                syntax("RELAY", "channel STATUS [group ID]", ServiceSyntaxKind.literal)] : null;
         case ServiceAction.relayPair: return relaySyntax(v21, "PAIR [IN | BOTH]");
         case ServiceAction.relayApprove: return relaySyntax(v21, "APPROVE");
         case ServiceAction.relayDirection: return relaySyntax(v21, "DIRECTION {IN | BOTH}");

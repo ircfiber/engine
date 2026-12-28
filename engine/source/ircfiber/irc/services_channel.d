@@ -383,9 +383,13 @@ private enum string M_RELAY_CODE = "The code for \x02%s\x02 is \x02%s\x02. It wo
 private enum string M_RELAY_ON = "The relay is on: \x02%s\x02 is linked with \x02%s\x02.";
 private enum string M_RELAY_APPROVED = "Approved. Now waiting for \x02%s\x02 to agree.";
 private enum string M_RELAY_NOTIFYING = "Approved. Waiting for the relay to notify \x02%s\x02.";
+private enum string M_RELAY_CHECKING = "Approved. Checking Signal membership.";
 private enum string M_RELAY_INTO_IRC = "The relay for \x02%s\x02 now only brings messages into IRC.";
 private enum string M_RELAY_ASKED =
     "Asked \x02%s\x02 to allow messages from \x02%s\x02. Nothing changes until someone there agrees.";
+private enum string M_RELAY_PRIVATE =
+    "A Signal group member can privately send /direction both %s to the relay. Nothing changes until then.";
+private enum string M_RELAY_SHARED = "Multiple Signal groups are inbound only.";
 private enum string M_RELAY_PAUSED = "The relay for \x02%s\x02 is paused.";
 private enum string M_RELAY_RESUMED =
     "The relay for \x02%s\x02 is on again. Messages sent while it was paused are not copied.";
@@ -4936,6 +4940,7 @@ private struct RelayState {
     string direction;
     /// The other room has not answered a request to allow replies.
     bool bothRequested;
+    bool sharedSignal;
     bool replies;
     string approvedThere;
     string approvedHere;
@@ -4978,6 +4983,18 @@ private long parseUtc(string text) {
     catch (DateTimeException) return 0;
 }
 
+private bool signalGroupId(string id) {
+    if (id.length != 8) return false;
+    foreach (char c; id) if (!isDigit(c) && (c < 'a' || c > 'f')) return false;
+    return true;
+}
+
+private bool signalTargetMatches(string token, string channel) {
+    if (token.length < 8 || !signalGroupId(token[0 .. 8])) return false;
+    return token.length == 8 || (token.length == 9 + channel.length && token[8] == '@'
+        && icmp(token[9 .. $], channel) == 0);
+}
+
 /// STATUS reply into `r`; `r.problem`/`r.denied` say why it is unusable.
 private void parseRelayStatus(AnopeGrammar g, bool delegate(string) isChannel, const ServiceFrame block,
         ref RelayState r) {
@@ -4997,13 +5014,23 @@ private void parseRelayStatus(AnopeGrammar g, bool delegate(string) isChannel, c
         r.problem = "relay_unrecognised";
         return;
     }
+    // BotServ emits these keys only on shared links. One active group
+    // plus a pending link already counts. Treat each as a row, not a
+    // continuation of State; never search a room name for a group ID.
+    const(string)[] keys = RELAY_ROWS;
+    foreach (line; lines) {
+        if (line.length >= 15 && line.startsWith("Group ") && line[14] == ':'
+                && (line.length == 15 || line[15] == ' ') && signalGroupId(line[6 .. 14]))
+            keys ~= line[0 .. 14];
+    }
     string row(string key) {
         bool found;
-        auto value = g.infoValue(key, block, found, RELAY_ROWS);
+        auto value = g.infoValue(key, block, found, keys);
         return found ? value.strip : "";
     }
     auto nick = row(K_RELAY_BOT);
     r.network = wordValue(g, RELAY_NETWORKS, row(K_RELAY_NETWORK));
+    r.sharedSignal = r.network == "signal" && keys.length > RELAY_ROWS.length;
     r.connection = wordValue(g, RELAY_CONNECTIONS, row(K_RELAY_CONNECTION));
     r.state = wordValue(g, RELAY_STATES, row(K_RELAY_STATE));
     auto replies = wordValue(g, RELAY_REPLIES, row(K_RELAY_REPLIES));
@@ -5129,6 +5156,8 @@ private string relayRefusal(const ref RelayState r, RelayChange change) {
             if (r.state != "approval") return "nothing_to_approve";
             return r.approvedHere.length ? "already_approved" : "";
         case RelayChange.direction:
+            if (r.sharedSignal) return "multiple_signal_groups";
+            goto case RelayChange.disconnect;
         case RelayChange.disconnect: return r.state == "unlinked" ? "not_linked" : "";
         case RelayChange.pause:
             if (!linked) return "not_linked";
@@ -5194,15 +5223,22 @@ private bool completeRelayUnread(ServicesTransaction txn, const ref RelayState r
     return true;
 }
 
-private AckRule[] relayRules(RelayChange change, bool both) {
+private AckRule[] relayRules(RelayChange change, bool both, bool signal) {
     AckRule[] r;
     final switch (change) {
         case RelayChange.pair: r = [AckRule(M_RELAY_CODE, AckKind.accepted, "")]; break;
         case RelayChange.approve:
             r = [AckRule(M_RELAY_ON, AckKind.accepted, ""), AckRule(M_RELAY_APPROVED, AckKind.accepted, ""),
                 AckRule(M_RELAY_NOTIFYING, AckKind.accepted, "")];
+            if (signal) r ~= AckRule(M_RELAY_CHECKING, AckKind.accepted, "");
             break;
-        case RelayChange.direction: r = [AckRule(both ? M_RELAY_ASKED : M_RELAY_INTO_IRC, AckKind.accepted, "")]; break;
+        case RelayChange.direction:
+            r = [AckRule(both ? M_RELAY_ASKED : M_RELAY_INTO_IRC, AckKind.accepted, "")];
+            if (signal && both) {
+                r ~= AckRule(M_RELAY_PRIVATE, AckKind.accepted, "");
+                r ~= AckRule(M_RELAY_SHARED, AckKind.rejected, "multiple_signal_groups");
+            }
+            break;
         case RelayChange.pause: r = [AckRule(M_RELAY_PAUSED, AckKind.accepted, "")]; break;
         case RelayChange.resume: r = [AckRule(M_RELAY_RESUMED, AckKind.accepted, "")]; break;
         case RelayChange.disconnect: r = [AckRule(M_RELAY_DISCONNECTED, AckKind.accepted, "")]; break;
@@ -5220,6 +5256,22 @@ private AckRule[] relayRules(RelayChange change, bool both) {
         AckRule(M_RELAY_OFF, AckKind.rejected, "relay_off"),
         AckRule(M_RELAY_OFFLINE, AckKind.rejected, "relay_offline"),
     ];
+}
+
+private Ack relayAck(AnopeGrammar g, const string[] lines, RelayChange change, bool both, bool signal,
+        string channel, out string target) {
+    auto ack = classify(g, lines, relayRules(change, both, signal));
+    if (signal && change == RelayChange.direction && both && ack.state == "accepted") {
+        // The legacy ACK captures room and channel. The private one has
+        // just the member's target and must be the sole reply.
+        foreach (caps; ack.accepted) {
+            if (caps.length != 1) continue;
+            if (ack.accepted.length != 1 || ack.reason.length || !signalTargetMatches(caps[0], channel))
+                return Ack("unknown", "unrecognised_reply");
+            target = caps[0];
+        }
+    }
+    return ack;
 }
 
 /// Pairing codes of one write: never in generic details.
@@ -5298,19 +5350,31 @@ private final class RelayChangeOperation : ChannelOperation {
                         completeIncomplete(txn, w);
                         return;
                     }
-                    auto ack = classify(g, servicePlainLines(w), relayRules(change, both));
+                    string target;
+                    auto ack = relayAck(g, servicePlainLines(w), change, both, r.network == "signal", channel, target);
                     readRelay(txn, g, channel, (RelayState rb, ServiceFrame rf) {
                         const ok = frameComplete(rf) && rb.read && rb.bot.registered;
-                        // An unrecognised PAIR reply may hold a code nothing
-                        // here can name.
-                        auto details = change == RelayChange.pair && ack.state == "unknown" ? null
-                            : safeDetails(txn, w.lines, relaySecrets(change, ack, r, rb));
+                        // Never pass an unchecked code or private command through details.
+                        const hide = (change == RelayChange.pair && ack.state == "unknown")
+                            || (change == RelayChange.direction && (target.length || ack.state == "unknown"
+                                || ack.state == "partial"));
+                        auto details = hide ? null : safeDetails(txn, w.lines, relaySecrets(change, ack, r, rb));
+                        bool expected = ok && txn.sameNick(r.nick, rb.nick) && relayShows(rb, change, both);
+                        auto data = relayView(channel, rb);
+                        if (target.length) {
+                            // A member can approve before STATUS arrives. Only a
+                            // still-pending request needs the private instruction.
+                            expected = expected && rb.network == "signal" && !rb.sharedSignal
+                                && r.room.length && rb.room == r.room && r.direction == "in"
+                                && (r.state == "on" || r.state == "paused")
+                                && (rb.state == "on" || rb.state == "paused")
+                                && (rb.bothRequested ? rb.direction == "in" : rb.direction == "both");
+                            if (expected && rb.bothRequested) data["signalDirectionTarget"] = Json(target);
+                        }
                         // A refusal changes nothing, and the other room can move
                         // the state at any time: a difference is not a partial write.
-                        // Another relay's state proves nothing about this one.
-                        completeWrite(txn, ack, ok,
-                            ok && txn.sameNick(r.nick, rb.nick) && relayShows(rb, change, both), false,
-                            relayView(channel, rb), servicesRevision(txn, relayBasis(channel, rb)),
+                        completeWrite(txn, ack, ok, expected, false,
+                            data, servicesRevision(txn, relayBasis(channel, rb)),
                             relayCapabilities(s, a, rb), details);
                     });
                 });
@@ -6653,7 +6717,7 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
     // Acknowledgements.
     {
         Ack ack(RelayChange change, bool both, string[] lines...) {
-            return classify(g21, plainLines(lines), relayRules(change, both));
+            return classify(g21, plainLines(lines), relayRules(change, both, false));
         }
         auto paired = ack(RelayChange.pair, true,
             "The code for \x02#c\x02 is \x028N3-K7P\x02. It works once, for 10 minutes.", "Add ircfiber.01 to the group.");
@@ -6721,7 +6785,7 @@ private void relayServicesChecks(void delegate(string name, bool cond) ok, Anope
         }
         bool proves(ServiceAction action, ServiceFrame f) {
             auto specs = servicesSyntax(action, true);
-            return specs.length == 1 && classifyServicesCommandHelp(candidate, specs[0], f).state == "allowed";
+            return specs.any!(spec => classifyServicesCommandHelp(candidate, spec, f).state == "allowed");
         }
         ok("relay syntax: production Anope is a candidate release",
             anopeRelease(RELAY_CHECK_VERSION) == AnopeRelease.unknown && candidate.supported && candidate.v21);
