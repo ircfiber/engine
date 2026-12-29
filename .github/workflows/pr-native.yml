@@ -1,0 +1,28 @@
+name: Engine PR
+
+on:
+  pull_request:
+    paths:
+      - 'engine/**'
+      - 'backend/**'
+      - 'common'
+      - '.gitmodules'
+      - 'Containerfile.engine'
+      - 'patches/**'
+      - 'scripts/apply-vibe-*.sh'
+      - '.github/workflows/pr-native.yml'
+
+permissions:
+  contents: read
+concurrency:
+  group: engine-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  parser:
+    name: Parser and pinned common
+    uses: ircfiber/.github/.github/workflows/validate-d.yml@1de54e8b7f73fdb119467bcb70d16ef923cf11cc
+    with:
+      package: engine
+      contract: parser-test
+      patch: stream
