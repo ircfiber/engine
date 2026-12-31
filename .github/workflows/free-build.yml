@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Resolve pinned common commit
@@ -27,7 +27,7 @@ jobs:
           entry=$(git ls-tree --format='%(objectmode) %(objecttype) %(objectname)' HEAD -- common)
           [[ $entry == '160000 commit '* ]]
           echo "sha=${entry##* }" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ircfiber/common
           ref: ${{ steps.common.outputs.sha }}
@@ -37,7 +37,7 @@ jobs:
         run: |
           test "$(git -C common rev-parse HEAD)" = "$(git rev-parse HEAD:common)"
           bash scripts/build-artifact.sh engine "$GITHUB_SHA"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: github.event_name == 'workflow_dispatch'
         with:
           name: free-engine
