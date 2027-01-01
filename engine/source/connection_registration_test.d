@@ -14,6 +14,7 @@ import ircfiber.irc.connection : parseJoinThrottleSeconds, remainingJoinDelayMs,
     upsertRosterEntry, applyNamesBurst, isSaslRequiredRefusal, extractServerReason,
     saslMechanismOffered, fiberMlsBackstopChecks, fiberMlsWireChecks, servicesIdentityWireChecks,
     ircv3ProtocolChecks, recoveryRouteChecks, silentTransportRouteChecks, serverHangupRouteChecks, lastResortRouteChecks,
+    configEvidenceChecks,
     sharedExitRouteChecks, serverAddressChecks, connectionBudgetChecks,
     slowdownWireChecks, membershipRecoveryWireChecks, bncAutomationWireChecks,
     holderCertificateRegistrationChecks, bncClientCertificateChecks,
@@ -411,6 +412,7 @@ void main() {
     foreach (check; serverHangupRouteChecks()) ok(check.name, check.passed);
     stderr.writeln("\n[connection.last-resort] DigitalOcean after every other route, never after a live-session ban");
     import ircfiber.testing.isolated_db : isolatedTestRedis;
+    foreach (check; configEvidenceChecks(isolatedTestRedis("configuration attempt evidence"))) ok(check.name, check.passed);
     foreach (check; lastResortRouteChecks(isolatedTestRedis("last-resort session bans"))) ok(check.name, check.passed);
     stderr.writeln("\n[connection.tls] holder capability and registration gate");
     foreach (check; holderCertificateRegistrationChecks()) ok(check.name, check.passed);
