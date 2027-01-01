@@ -24,6 +24,7 @@ import ircfiber.models.irc_event : IRCRawEvent;
 import ircfiber.irc.manager : ConnectionManager;
 import ircfiber.irc.server : ConnectionServer;
 import ircfiber.irc.registry : ServerRegistry;
+import ircfiber.irc.config_evidence : setEvidenceInstance;
 import ircfiber.irc.engine_janitor : EngineJanitor, purgeLocalServerNamespace, bumpServerStateTTLs;
 import ircfiber.irc.connection : setEgressRedis, supportedRoutingRoutes;
 version (MemoryReliabilityHarness) import ircfiber.irc.connection : Ircv3Check;
@@ -422,28 +423,8 @@ EngineContext bootstrapEngine() {
     localServer.gitCommitUrl = bi.commitUrl;
     localServer.assignedNetworks = [];
 
-    // Apply admin-saved engine config overrides from Redis.
-    // The admin panel writes to irc:engine:config:<serverId> but the engine
-    // starts with whatever was in the env vars. We read the saved config and
-    // overlay it onto our local server record so admin changes take effect
-    // without restarting the engine.
-    try {
-        auto cfg = serverRegistry.getEngineConfig(localServer.serverId);
-        if (cfg.priority != 0) {
-            localServer.priority = cfg.priority;
-            logInfo("Applied engine config: priority=%d", cfg.priority);
-        }
-        if (cfg.maxConnections != 0) {
-            localServer.maxConnections = cfg.maxConnections;
-            logInfo("Applied engine config: maxConnections=%d", cfg.maxConnections);
-        }
-        if (cfg.fallbackOnly) {
-            localServer.fallbackOnly = true;
-            logInfo("Applied engine config: fallbackOnly=true");
-        }
-    } catch (Exception e) {
-        logWarn("Failed to apply engine config overrides: %s", e.msg);
-    }
+    // Capture the unmodified boot triplet once, before the first overlay.
+    serverRegistry.refreshConfig(localServer);
 
     // ── Orphan guard: build valid-user-ID set ────────────────────────
     // Networks whose userId doesn't match any existing MongoDB user are
@@ -1003,8 +984,20 @@ void startHeartbeatTask(ref EngineContext ctx) {
                     cast(long)ctx.localServer.registrationUnavailableFor.length,
                     ["serverId":   ctx.localServer.serverId]);
                 catch (Throwable) {}
-                try ctx.serverRegistry.syncServerState(ctx.localServer.serverId, ctx.localServer);
-                catch (Throwable) {}
+                // Read once per beat, before publishing either server snapshot.
+                // Invalid or unavailable overrides retain the last good values.
+                ctx.serverRegistry.refreshConfig(ctx.localServer);
+                try {
+                    ctx.serverRegistry.syncServerState(ctx.localServer.serverId, ctx.localServer);
+                    const report = ctx.localServer.configObservation;
+                    import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY;
+                    const ready = !ctx.localServer.draining && report.policyReadState == "valid"
+                        && (report.overrideState == "valid" || report.overrideState == "absent")
+                        && !ctx.redis.getDb().exists(NETWORK_WRITE_EXCLUSION_KEY);
+                    setEvidenceInstance(ctx.localServer.serverId, report.instanceId, report.overrideMarker, ready);
+                } catch (Throwable) {
+                    setEvidenceInstance(ctx.localServer.serverId, "", "", false);
+                }
 
                 // Read canonical assignments from irc:assignments.
                 ctx.serverRegistry.getAllAssignments();
@@ -1054,15 +1047,9 @@ void startHeartbeatTask(ref EngineContext ctx) {
                 // Persist the now-clean assignedNetworks back to the server record.
                 try ctx.serverRegistry.syncServerState(
                     ctx.localServer.serverId, ctx.localServer);
-                catch (Throwable) {}
-
-                // Re-read engine config from Redis so admin changes take effect.
-                try {
-                    auto cfg = ctx.serverRegistry.getEngineConfig(ctx.localServer.serverId);
-                    if (cfg.priority != 0) ctx.localServer.priority = cfg.priority;
-                    if (cfg.maxConnections != 0) ctx.localServer.maxConnections = cfg.maxConnections;
-                    ctx.localServer.fallbackOnly = cfg.fallbackOnly;
-                } catch (Throwable) { }
+                catch (Throwable) {
+                    setEvidenceInstance(ctx.localServer.serverId, "", "", false);
+                }
 
                 // Heartbeat health is visible via Redis TTL + engine.heartbeat span
                 // (every 60s). The per-beat "Heartbeat sent" line is debug
@@ -1092,6 +1079,7 @@ void startHeartbeatTask(ref EngineContext ctx) {
                 // starts from the short end of the curve again.
                 backoffMs = 0;
             } catch (Throwable e) {
+                setEvidenceInstance(ctx.localServer.serverId, "", "", false);
                 // Enterprise: catch Throwable (covers SyncError, AssertError)
                 // Previously only Exception, so SyncError from vibe-d's
                 // __gshared/Mutex robust path killed the heartbeat fiber
