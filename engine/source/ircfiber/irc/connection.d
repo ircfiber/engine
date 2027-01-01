@@ -4021,6 +4021,105 @@ Ircv3Check[] connectionBudgetChecks(RedisStorage redis) {
         binding.bind(redis, sid, approved, account, endpoint, unixMsNow());
         checks ~= Ircv3Check("unlisted peer receives no user identity", !binding.ident.length && !redis.getDb().exists(key));
     }
+    checks ~= verifiedLoginBanChecks(redis);
+    return checks;
+}
+
+version (FiberMlsWireHarness)
+private Ircv3Check[] verifiedLoginBanChecks(RedisStorage redis) {
+    import ircfiber.testing.isolated_db : connectIsolatedTestMongo, insertOwnedTestNetwork, removeTestNetwork;
+    import std.exception : enforce;
+    import vibe.core.net : listenTCP;
+    import vibe.data.json : parseJsonString;
+    import vibe.stream.operations : readLine;
+    if (!connectIsolatedTestMongo("verified account bans", "ircfiber_registration_test")) return null;
+    Ircv3Check[] checks;
+    enum refusal = "You are banned from this server- SASL authentication to a verified NickServ account is required.";
+    enum closing = "ERROR :Closing Link: 192.0.2.1 (K-Lined)\r\n";
+    foreach (duringMotd; [false, true]) {
+        auto events = EngineEventChannel.create();
+        scope(exit) events.close();
+        const id = insertOwnedTestNetwork("");
+        scope(exit) removeTestNetwork(id);
+        const network = id ~ ".example";
+        NetworkConfig cfg;
+        cfg.id = parseUUID(id);
+        cfg.host = "irc." ~ network;
+        cfg.name = "Verified login fixture";
+        cfg.nick = "me";
+        if (duringMotd) {
+            cfg.sasl = SASLMechanism.plain;
+            cfg.saslUsername = "me";
+        }
+        auto c = new PersistentIRCClient(cfg, events, redis, "", randomUUID());
+        auto db = redis.getDb();
+        scope(exit) {
+            db.hdel(RedisKeys.connectionHolds(), network);
+            db.del(RedisKeys.connectionLeases(network));
+            db.del(RedisKeys.networkNick(id));
+            db.del(RedisKeys.networkNickRevision(id));
+        }
+        c.connectionLease = ConnectionLease(network, "direct", id);
+        enforce(claimConnection(redis, c.connectionLease, defaultExitLimit) == "ok");
+        auto other = ConnectionLease(network, "direct", "other");
+        enforce(claimConnection(redis, other, defaultExitLimit) == "ok");
+        c.countExit();
+        c.attemptCount = 2;
+        c.nextRetryAtMs = unixMsNow() + 30_000;
+        auto relay = listenTCP(0, (TCPConnection peer) {
+            try {
+                if (duringMotd) {
+                    while (!(cast(const(char)[]) peer.readLine(65536, "\n")).startsWith("USER ")) {}
+                    peer.write(":irc.example 903 me :SASL successful\r\n:irc.example 001 me :Welcome\r\n"
+                        ~ "ERROR :Closing Link: 192.0.2.1 (" ~ refusal ~ ")\r\n" ~ closing);
+                } else {
+                    peer.write(":irc.example 465 me :" ~ refusal ~ "\r\n" ~ closing);
+                }
+                peer.flush();
+                peer.close();
+            } catch (Exception) {}
+        }, "127.0.0.1");
+        scope(exit) relay.stopListening();
+        c.connection = connectTCP("127.0.0.1", relay.bindAddress.port);
+        scope(exit) if (c.transportAlive) c.transportClose();
+        bool parked;
+        try {
+            if (duringMotd) {
+                c.state = ConnectionState.connecting;
+                c.performRegistration(2000);
+            } else {
+                c.observed001AtMs = c.connectedAtMs = unixMsNow();
+                c.state = ConnectionState.connected;
+                c.processEvents();
+            }
+        } catch (SaslParkedException) parked = true;
+
+        const hint = duringMotd ? "verified email" : "SASL authentication";
+        const phase = duringMotd ? "after 903 and 001 during MOTD" : "after registration without SASL";
+        const info = c.getLastFailInfo;
+        const doc = AppMongoConnection.getDb()["networks"].findOne(["id": id]);
+        checks ~= Ircv3Check(phase ~ ": the account stays parked across restart with no pending retry",
+            parked && c.config.disabled && doc["disabled"].get!bool && !c.shouldReconnect()
+            && c.state == ConnectionState.disconnected && c.getRetryStatus.isNull
+            && info.type_ == "sasl_required" && info.reason.canFind(hint) && c.lastDisconnectReason == info.reason);
+        string[] notices;
+        IRCRawEvent event;
+        while (events.bufferFill && events.tryConsumeOne(event, Duration.zero)) {
+            if (event.command == "CONNECTION_RETRY_STATUS")
+                notices ~= parseJsonString(event.retryStatusPayload)["nextRetryAtMs"].get!long == 0 ? "clear" : "retry";
+            if (event.command == "CONNECTION_FAIL") notices ~= parseJsonString(event.failInfoPayload)["type"].get!string;
+            if (event.command == "DISCONNECTED") notices ~= event.text;
+        }
+        checks ~= Ircv3Check(phase ~ ": trailing K-line cannot replace the actionable disconnect",
+            notices == ["clear", "sasl_required", info.reason]);
+        const rule = parseJsonString(db.hget(RedisKeys.connectionHolds(), network).idup);
+        auto next = ConnectionLease(network, "elsewhere", "next");
+        checks ~= Ircv3Check(phase ~ ": only the refused socket retires and the full network hold survives",
+            !c.transportAlive && !exitShare(network, "direct") && !db.hget(RedisKeys.connectionLeases(network), id).length
+            && db.hget(RedisKeys.connectionLeases(network), "other").length
+            && rule["blockedUntilMs"].get!long - unixMsNow() > 86_000_000
+            && claimConnection(redis, next, defaultExitLimit) == "blocked");
+    }
     return checks;
 }
 
@@ -4185,6 +4284,28 @@ Ircv3Check[] sharedExitRouteChecks() {
     // Libera on 2026-12-24: the login worked, but a VPN exit needs a verified
     // account there. The direct address did not.
     enum refusal = "You are banned from this server- SASL authentication to a verified NickServ account is required.";
+    auto chat = client(owner);
+    chat.observed001AtMs = unixMsNow();
+    chat.processLine(":someone!u@example.org PRIVMSG #test :Closing Link: " ~ refusal);
+    chat.processLine(":some.server NOTICE me :Closing Link: " ~ refusal);
+    chat.processLine(":someone!u@example.org 465 me :" ~ refusal);
+    checks ~= Ircv3Check("chat, notices and user-prefixed replies cannot impose a server ban",
+        !chat.config.disabled && !chat.lastErrorText.length && !chat.throttledUntil);
+    chat.processLine(":irc.example 376 me ERROR :Closing Link: " ~ refusal);
+    checks ~= Ircv3Check("a squashed server error still imposes the hold but never disables the account",
+        !chat.config.disabled && chat.throttledUntil > unixMsNow());
+    auto incomplete = client(owner, SASLMechanism.plain);
+    incomplete.observed001AtMs = unixMsNow();
+    incomplete.processLine(":irc.example 465 me :" ~ refusal);
+    checks ~= Ircv3Check("a login that never completed is not evidence of an unverified account",
+        !incomplete.config.disabled && !incomplete.saslUnqualified && incomplete.throttledUntil > unixMsNow());
+    auto maintenance = client(owner);
+    maintenance.observed001AtMs = unixMsNow();
+    maintenance.maintenanceDeadlineMs = unixMsNow() + 60_000;
+    maintenance.processLine("ERROR :" ~ refusal);
+    checks ~= Ircv3Check("maintenance retains the ban without disabling the account",
+        !maintenance.config.disabled && maintenance.throttledUntil > unixMsNow());
+    hostEgressBanUntil = null;
     auto unverified = client(owner, SASLMechanism.plain);
     unverified.saslSucceeded = true;
     string[] walked;
@@ -13112,6 +13233,15 @@ final class PersistentIRCClient {
         config.disabled = true;
         try transportClose(); catch (Exception e) logWarn("park[%s]: transport close failed: %s", config.name, e.msg);
         state = ConnectionState.disconnected;
+        // A park skips handleDisconnection. Retire the welcomed socket's
+        // lease and trial without publishing a second, generic failure.
+        if (observed001AtMs) {
+            if (egressTrialToken.length) {
+                egressTrialRefused = true;
+                settleEgressTrialOnEnd(0, false);
+            }
+            resetConnectionTelemetry();
+        }
         lastDisconnectReason = msg;
         emitLog("error", msg);
         logWarn("park[%s]: %s", config.name, msg);
@@ -13131,6 +13261,7 @@ final class PersistentIRCClient {
                 info.type_, info.reason, info.killedReason, info.sslVerifyError));
             catch (Exception) {}
         }
+        disconnectedEmitted = true;
         try eventChannel.put(IRCRawEvent.makeDisconnected(config.name, config.id.toString(), msg));
         catch (Exception) {}
     }
@@ -13780,18 +13911,14 @@ final class PersistentIRCClient {
                             emitLog("sasl_done", "SASL already authenticated (907)");
                             break;
 
-                        case "465": // ERR_YOUREBANNEDCREEP — server ban during registration
-                            lastErrorText = evt.text;
-                            evt.network = config.name; evt.timestampMs = resolveTimestamp(evt); eventChannel.put(evt);
-                            applyRegistrationRefusal(evt.text.length ? evt.text : evt.command, true);
-                            throw new Exception("Server banned connection during registration: " ~ evt.text);
+                        case "465": // ERR_YOUREBANNEDCREEP
                         case "ERROR":
+                            if (evt.prefix.canFind('!')) break;
                             lastErrorText = evt.text;
-                            evt.network     = config.name;
-                            evt.timestampMs = resolveTimestamp(evt);
                             eventChannel.put(evt);
-                            applyRegistrationRefusal(evt.text.length ? evt.text : evt.command);
-                            throw new Exception("Server closed connection during registration: " ~ evt.text);
+                            handleServerRefusal(evt, true);
+                            throw new Exception((evt.command == "465" ? "Server banned" : "Server closed")
+                                ~ " connection during registration: " ~ evt.text);
 
                         // draft/metadata-2 replies and RPL_LOGGEDIN/OUT:
                         // same bookkeeping as after registration.
@@ -14296,15 +14423,42 @@ private void processEvents() {
                     ["network": config.name, "host": config.host, "egress": key, "event": "sasl_gate_failover"]);
                 return;
             }
-            const msg = saslRequiredMessage();
-            parkNetwork(msg, "sasl_required", saslUnqualified ? "sasl_unverified_parked" : "sasl_required_parked");
-            throw new SaslParkedException(msg);
+            parkForRequiredSasl();
         }
         throttledUntil = Clock.currTime.toUnixTime!long * 1000 + 30 * 60 * 1000;
         emitLog("info", config.host ~ " requires SASL, but the SASL " ~ saslMechanismName(config.sasl)
             ~ " login did not complete on this connection — retrying in 30 minutes.");
         logJsonMap("warn", "connection", "SASL required but login incomplete — 30m backoff",
             ["network": config.name, "host": config.host, "egress": key, "event": "sasl_gate_incomplete"]);
+    }
+
+    private void parkForRequiredSasl() {
+        const msg = saslRequiredMessage();
+        parkNetwork(msg, "sasl_required", saslUnqualified ? "sasl_unverified_parked" : "sasl_required_parked");
+        throw new SaslParkedException(msg);
+    }
+
+    /// Only explicit ERROR/465 replies can park a welcomed account. The
+    /// refusal can share the 001 read or arrive after the MOTD. In either
+    /// case it is still a ban, not an invitation to try another route.
+    private void handleServerRefusal(ref const IRCRawEvent event, bool registering) {
+        bool verifiedBan;
+        if (observed001AtMs && isServerPrefix(event) && isSaslRequiredRefusal(event.text) && isBanError(event.text)) {
+            const reason = event.text.toLower();
+            verifiedBan = reason.canFind("verified") && reason.canFind("account");
+        }
+        if (registering && !verifiedBan) {
+            applyRegistrationRefusal(event.text.length ? event.text : event.command, event.command == "465");
+            return;
+        }
+        if (verifiedBan && !maintenanceActive() && !detachedForHotSwap && !isShutdownRequested
+                && !lineFromBacklog && (config.sasl == SASLMechanism.none || saslSucceeded)) {
+            lastErrorText = event.text;
+            applyBanPolicy(event.text);
+            saslUnqualified = config.sasl != SASLMechanism.none;
+            parkForRequiredSasl();
+        }
+        handleServerError(event.text);
     }
 
     /// Do not carry a refusal to another address. A personal ban during
@@ -14991,7 +15145,8 @@ private void processEvents() {
         // Detect this pattern by examining the trailing text for canonical
         // ERROR signals ("ERROR" command-name as a sub-token, or "Closing
         // Link:" templated prefix), and re-dispatch as case "ERROR" if so.
-        if (looksLikeSquashedError(event.text)) {
+        if (event.command.length == 3 && event.command[0] >= '0' && event.command[0] <= '9'
+                && event.command != "465" && isServerPrefix(event) && looksLikeSquashedError(event.text)) {
             handleServerError(event.text);
             // Continue to also publish the original 376 event for the UI
             // so existing handlers (MIB/366) still get visibility into
@@ -15314,13 +15469,10 @@ private void processEvents() {
                     return;
                 break;
 
-                        case "ERROR":
-                            handleServerError(event.text);
-                            break;
-
-                        case "465": // ERR_YOUREBANNEDCREEP — treat as host-ban like ERROR
-                            handleServerError(event.text);
-                            break;
+            case "ERROR":
+            case "465": // ERR_YOUREBANNEDCREEP
+                if (!event.prefix.canFind('!')) handleServerRefusal(event, false);
+                break;
 
             case "305": // RPL_UNAWAY — no longer away
                 // The server removed our away: ownership returns to none
