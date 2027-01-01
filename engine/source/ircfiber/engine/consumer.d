@@ -680,6 +680,8 @@ private void handleAdmittedControlMessage(ref EngineContext ctx, ControlMessage 
                     return; // Discard silently — the in-flight one will
                             // produce its own user-visible events.
                 }
+                import ircfiber.irc.config_evidence : excludeManualEvidence;
+                excludeManualEvidence(ctx.redis, msg.networkId);
                 markReconnectInFlight(msg.networkId, configKey);
                 const pendingGeneration = pendingReconnects[msg.networkId].generation;
 

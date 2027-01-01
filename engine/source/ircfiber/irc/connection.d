@@ -38,6 +38,7 @@ import ircfiber.default_network : DEFAULT_FIBER_HOST;
 import ircfiber.irc.routing_policy : RouteKind, RoutingPreferences, EffectiveRoutingPolicy, routeToken,
     isProxyRoute;
 import ircfiber.irc.routing_policy_store : loadEffectiveRoutingPolicy;
+import ircfiber.irc.config_evidence : DialEvidence, AttemptOutcome;
 import ircfiber.metadata : USER_METADATA_KEYS, CHANNEL_METADATA_KEYS, PROFILE_KEYS, isValidMetadataValue;
 import ircfiber.db.lastseen : LastSeenRepository, heartbeatEchoJson;
 import ircfiber.db.messages : MessageRepository;
@@ -646,8 +647,9 @@ private EffectiveRoutingPolicy currentRoutingPolicy(string host, const RoutingPr
     }
 }
 
-private RouteKind[] requireRoutingOrder(string host, const RoutingPreferences routing) {
+private RouteKind[] requireRoutingOrder(string host, const RoutingPreferences routing, DialEvidence* evidence = null) {
     auto effective = currentRoutingPolicy(host, routing);
+    if (evidence !is null) evidence.observe(effective.revision);
     if (!effective.available)
         throw new RoutingPolicyBlockedException(effective.errorCode);
     if (effective.order.length == 0)
@@ -655,8 +657,8 @@ private RouteKind[] requireRoutingOrder(string host, const RoutingPreferences ro
     return effective.order;
 }
 
-private void requirePermittedRoute(string host, const RoutingPreferences routing, RouteKind kind) {
-    if (!requireRoutingOrder(host, routing).canFind(kind))
+private void requirePermittedRoute(string host, const RoutingPreferences routing, RouteKind kind, DialEvidence* evidence = null) {
+    if (!requireRoutingOrder(host, routing, evidence).canFind(kind))
         throw new RoutingPolicyBlockedException("routing_policy_blocked");
 }
 
@@ -2587,7 +2589,7 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
                                                     ConnectProgress progress,
                                                     out DialResult dr,
                                                     scope DialResult delegate(DialRequest, DialProgress, RouteKind, string) ownedDial = null,
-                                                    bool scoreFailures = true) {
+                                                    bool scoreFailures = true, DialEvidence* evidence = null) {
     auto proxy = candidate.proxy;
     if (proxy !is null && proxy.provider != candidate.kind)
         throw new RoutingPolicyBlockedException("routing_policy_blocked", "concrete proxy provider changed");
@@ -2635,7 +2637,7 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
 
     if (proxy is null) {
         // Unproxied: the holder resolves, filters/races and reports.
-        requirePermittedRoute(host, routing, candidate.kind);
+        requirePermittedRoute(host, routing, candidate.kind, evidence);
         dr = ownedDial is null ? holder.dial(req, wrapped) : ownedDial(req, wrapped, candidate.kind, candidate.trialToken);
         return dr.stream;
     }
@@ -2648,7 +2650,7 @@ private TCPConnection happyEyeballsConnectWithProxy(HolderClient holder, DialTag
         ~ (candidate.address.length ? "" : "exit resolves the name, ")
         ~ "up to " ~ HAPPY_EYEBALLS_RACE_TIMEOUT_SECONDS.to!string ~ "s)…");
     try {
-        requirePermittedRoute(host, routing, proxy.provider);
+        requirePermittedRoute(host, routing, proxy.provider, evidence);
         dr = ownedDial is null ? holder.dial(req, wrapped) : ownedDial(req, wrapped, candidate.kind, candidate.trialToken);
         recordMullvadSuccess(proxy.label);
         return dr.stream;
@@ -2986,15 +2988,16 @@ private TCPConnection happyEyeballsConnect(HolderClient holder, DialTag tag, str
                                            scope bool delegate() mayDial = null,
                                            scope DialResult delegate(DialRequest, DialProgress, RouteKind, string) ownedDial = null,
                                            const(long[string]) refused = null, bool bannedInSession = false,
-                                           const ServerAddresses servers = ServerAddresses.init) {
+                                           const ServerAddresses servers = ServerAddresses.init,
+                                           DialEvidence* evidence = null) {
     TCPConnection dialOne(RouteCandidate candidate, out DialResult r) {
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped before dial");
-        return happyEyeballsConnectWithProxy(holder, tag, host, port, tlsMode, candidate, routing, progress, r, ownedDial);
+        return happyEyeballsConnectWithProxy(holder, tag, host, port, tlsMode, candidate, routing, progress, r, ownedDial, true, evidence);
     }
-    const nativeSource = ipv6BindAddr.length && requireRoutingOrder(host, routing).canFind(RouteKind.ipv6)
+    const nativeSource = ipv6BindAddr.length && requireRoutingOrder(host, routing, evidence).canFind(RouteKind.ipv6)
         && nativeIpv6Prefix(holder).length ? ipv6BindAddr : "";
     return connectThroughEgressPlan(&dialOne, tag.networkId, host, port, tlsMode, routing,
-        unauthenticated, nativeSource, progress, avoidLabel, used, dr, mayDial, refused, bannedInSession, servers);
+        unauthenticated, nativeSource, progress, avoidLabel, used, dr, mayDial, refused, bannedInSession, servers, evidence);
 }
 
 /// Concrete identity of one candidate route, as the route memory keys it.
@@ -3028,15 +3031,16 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
                                                string avoidLabel, out EgressUsed used, out DialResult dr,
                                                scope bool delegate() mayDial = null,
                                                const(long[string]) refused = null, bool bannedInSession = false,
-                                               const ServerAddresses servers = ServerAddresses.init) {
+                                               const ServerAddresses servers = ServerAddresses.init,
+                                               DialEvidence* evidence = null) {
     import std.string : toLower;
     auto hostLower = host.toLower();
     const families = servers.families;
     const registered = routing.inherit && !routing.preferredExit.length && hasIrcRegistration(hostLower);
     if (bannedInSession) throw new RoutingPolicyBlockedException("session_ban");
-    requireRoutingOrder(hostLower, routing);
+    requireRoutingOrder(hostLower, routing, evidence);
     auto healthyForHost = getHealthyProxiesForHost(hostLower);
-    auto order = requireRoutingOrder(hostLower, routing);
+    auto order = requireRoutingOrder(hostLower, routing, evidence);
     const orderNowMs = unixMsNow();
     const endpointKey = routeEndpointKey(hostLower, port, tlsMode.toLower());
     // Filter the complete permitted provider set before pin resolution,
@@ -3112,7 +3116,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
         if (mayDial !is null && !mayDial()) throw new HolderUnavailableException("connection stopped during routing");
         // Admission/location lookups may yield; never resolve a pin or retarget
         // a provider disabled since the initial planning read.
-        if (!requireRoutingOrder(hostLower, routing).canFind(kind)) continue;
+        if (!requireRoutingOrder(hostLower, routing, evidence).canFind(kind)) continue;
         if (kind == RouteKind.ipv6 || kind == RouteKind.direct) {
             const source = kind == RouteKind.ipv6 ? ipv6BindAddr : "";
             if (kind == RouteKind.ipv6 && source.length == 0) {
@@ -3149,7 +3153,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
         if (routing.preferredExit.length && preferredProvider == kind) {
             // A location match and an idle retarget must stay in this tier.
             string reason;
-            if (!requireRoutingOrder(hostLower, routing).canFind(kind)) continue;
+            if (!requireRoutingOrder(hostLower, routing, evidence).canFind(kind)) continue;
             auto slot = acquireSlotForPin(hostLower, routing.preferredExit, reason, excluded);
             if (slot !is null && slot.provider == kind
                     && !(unauthenticated && isEgressSaslGatedForHost(hostLower, slotBanKey(slot)))) {
@@ -3164,12 +3168,12 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             const target = bestUnbannedLocationFor(hostLower);
             if (target.length) {
                 string reason;
-                if (!requireRoutingOrder(hostLower, routing).canFind(kind)) continue;
+                if (!requireRoutingOrder(hostLower, routing, evidence).canFind(kind)) continue;
                 auto slot = acquireSlotForPin(hostLower, target, reason, excluded);
                 if (slot !is null && slot.provider == kind) regular ~= slot;
             }
         }
-        if (!requireRoutingOrder(hostLower, routing).canFind(kind)) continue;
+        if (!requireRoutingOrder(hostLower, routing, evidence).canFind(kind)) continue;
         void appendTier(MullvadProxy*[] tier, bool recovery, bool rankMemory) {
             tier = tierAndOrderProxies(tier, mullvadRR, networkId, orderNowMs, avoidLabel);
             auto keys = new string[tier.length];
@@ -3202,6 +3206,8 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             appendTier(gated, false, false);
         }
     }
+    if (evidence !is null && (refused.length || avoidLabel.length || admissionNotes.length
+            || unavailable.length || gatedLast.length)) evidence.excluded = true;
     if (toTry.length + gatedLast.length == 0)
         throw new RoutingPolicyBlockedException("routing_policy_blocked", admissionSummary
             ~ (unavailable.length ? " (" ~ unavailable.join("; ") ~ ")" : ""));
@@ -3235,7 +3241,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
         // Do not spend more recovery trials on a destination already refused
         // in this pass. This never enables another route.
         if (candidate.recovery && destinationFailed) continue;
-        if (!requireRoutingOrder(hostLower, routing).canFind(kind)) continue;
+        if (!requireRoutingOrder(hostLower, routing, evidence).canFind(kind)) continue;
         // Atomic re-check right before the dial: a drain or quarantine that
         // landed after planning still stops it, and only a recovery-tier
         // candidate may claim the exit's single trial.
@@ -3243,6 +3249,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
         if (proxy !is null) {
             const adm = admitDial(exitRef(proxy), candidate.recovery);
             if (!adm.allowed) {
+                if (evidence !is null) evidence.excluded = true;
                 failures ~= proxy.label ~ " [admission]: " ~ adm.blockedState;
                 if (lastErr is null)
                     lastErr = new RoutingPolicyBlockedException("routing_policy_blocked",
@@ -3268,7 +3275,11 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             // Admission and progress callbacks can yield. Check again after
             // the claim, immediately before the transport seam; the real
             // holder wrapper also checks after composing its progress event.
-            requirePermittedRoute(hostLower, routing, kind);
+            requirePermittedRoute(hostLower, routing, kind, evidence);
+            if (evidence !is null) {
+                if (candidate.recovery || trialToken.length || capacityHit) evidence.excluded = true;
+                evidence.trying(kind);
+            }
             auto conn = dial(candidate, dr);
             // CONNECTED is observed transport evidence, not a reservation.
             noteRouteOutcome(endpointKey, hostLower, candidate, true);
@@ -3295,6 +3306,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             }
             return conn;
         } catch (NordCapacityException e) {
+            if (evidence !is null) evidence.excluded = true;
             // The account-wide refusal applies to every Nord label in this
             // pass. Only already-permitted alternative providers may follow.
             nordBlocked = true;
@@ -3315,6 +3327,7 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
         } catch (RoutingPolicyBlockedException e) {
             if (trialToken.length)
                 settleTrial(exitRef(proxy), trialToken, EgressTrialOutcome.abort, "");
+            if (evidence !is null) evidence.excluded = true;
             // No place will free up there: as if it had not been planned.
             if (e.code == "exit_banned") continue;
             terminalDnsTcpOnly = false;
@@ -3325,6 +3338,16 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
             if (!transportFailed) lastErr = e;
             continue;
         } catch (Exception e) {
+            // Only typed provider transport failures can vote. An intermediate
+            // failure remains provisional until the entire plan is exhausted.
+            if (evidence !is null) {
+                auto failed = cast(DialFailedException)e;
+                if (proxy is null || failed is null || !blamesExit(candidate, e)
+                    || (failed.phase != "tcp" && failed.phase != "socks5")
+                    || failed.msg.canFind("auth") || failed.msg.canFind("password")
+                    || failed.msg.canFind("bad target") || failed.msg.canFind("bad ATYP"))
+                    evidence.excluded = true;
+            }
             const serverFailed = isRouteDialFailure(e);
             // Plaintext on a TLS port: the server is up, this network's settings are wrong.
             const answered = e.msg.canFind("wrong version number");
@@ -3380,6 +3403,8 @@ private TCPConnection connectThroughEgressPlan(scope EgressDial dial, string net
     }
     if (auto failed = cast(DialFailedException) lastErr)
         failed.terminalDnsTcp = failed.terminalDnsTcp && terminalDnsTcpOnly && !capacityHit;
+    if (evidence !is null) evidence.exhausted = evidence.providers != 0 && !capacityHit
+        && !nordBlocked && !destinationFailed && !evidence.excluded && cast(DialFailedException)lastErr !is null;
     throw lastErr ? lastErr : new RoutingPolicyBlockedException("routing_policy_blocked");
 }
 
@@ -3445,6 +3470,7 @@ version (EgressPlanRegressionHarness) {
         RouteCandidate[] candidates;
         EgressUsed used;
         Exception failed;
+        DialEvidence* evidence;
         PendingQuarantine[string] savedPending;
 
         static EgressPlanHarness open(MullvadProxy[] pool) {
@@ -3525,7 +3551,7 @@ version (EgressPlanRegressionHarness) {
             candidates = null;
             DialResult dr;
             try connectThroughEgressPlan(&fakeDial, "network-a", host, port, tls, routing, unauthenticated,
-                ipv6, null, avoid, used, dr, mayDial, refused, bannedInSession, servers);
+                ipv6, null, avoid, used, dr, mayDial, refused, bannedInSession, servers, evidence);
             catch (Exception e) failed = e;
             return dialed;
         }
@@ -3591,6 +3617,147 @@ unittest {
     assert(cast(NordCapacityException) h.failed !is null);
     assert(h.admission.verdicts == ["nord-se:abort"]);
     assert(h.admission.openTrials.length == 0);
+}
+
+version (FiberMlsWireHarness)
+Ircv3Check[] configEvidenceChecks(RedisStorage redis) {
+    import ircfiber.irc.config_evidence : EvidenceWatch, evidenceEpoch, evidenceDescriptor,
+        evidenceFence, setEvidenceInstance, excludeManualEvidence;
+    import std.exception : enforce;
+    import vibe.core.net : listenTCP;
+    import vibe.data.json : parseJsonString;
+    import vibe.stream.operations : readLine;
+    enforce(redis !is null, "Configuration evidence requires disposable Redis");
+    auto db = redis.getDb();
+    enforce(!db.exists(evidenceDescriptor) && !db.exists(evidenceFence), "Isolated evidence namespace required");
+    const oldEpoch = db.get(evidenceEpoch);
+    auto events = EngineEventChannel.create();
+    scope(exit) events.close();
+    NetworkConfig cfg;
+    cfg.id = randomUUID();
+    cfg.nick = "me";
+    cfg.host = "evidence.example";
+    cfg.name = "configuration fixture";
+    const id = cfg.id.toString();
+    const sid = "engine-a";
+    const instance = randomUUID().toString();
+    auto c = new PersistentIRCClient(cfg, events, redis, sid, randomUUID());
+    EvidenceWatch watch;
+    watch.id = randomUUID().toString();
+    watch.secret = randomUUID().toString();
+    watch.epoch = 12;
+    watch.deadline = unixMsNow() + 600_000;
+    const key = watch.stream(instance);
+    scope(exit) {
+        setEvidenceInstance("", "", "", false);
+        db.del(key);
+        db.del(evidenceDescriptor);
+        db.del(watch.cohort);
+        if (oldEpoch.length) db.set(evidenceEpoch, oldEpoch);
+        else db.del(evidenceEpoch);
+        db.hdel(RedisKeys.networkAssignments(), id);
+        db.del(RedisKeys.networkNick(id));
+        db.del(RedisKeys.networkNickRevision(id));
+    }
+    setEvidenceInstance(sid, instance, "", true);
+    db.set(evidenceEpoch, "12");
+    db.set(evidenceDescriptor, watch.encode());
+    db.hset(watch.cohort, "ready", watch.id);
+    db.hset(watch.cohort, "m:" ~ watch.member(id), "1");
+    db.hset(RedisKeys.networkAssignments(), id, sid);
+    Ircv3Check[] checks;
+    string[] results() {
+        string[] outcomes;
+        auto stream = db.eval!string(`local v={} for _,e in ipairs(redis.call('xrange',KEYS[1],'-','+')) do
+            v[#v+1]=e[2][2] end return v`, [key], cast(string[])null);
+        foreach (raw; stream) {
+            enforce(!raw.canFind(id) && !raw.canFind(cfg.host), "Raw network identity in evidence");
+            auto event = parseJsonString(raw);
+            if (event["outcome"].get!string != "start") outcomes ~= event["outcome"].get!string;
+        }
+        return outcomes;
+    }
+    auto pool = EgressPlanHarness.standardPool();
+    auto h = EgressPlanHarness.open([pool[0], pool[2]]);
+    scope(exit) h.close();
+    h.policy.raw = `{"schema":1,"revision":0,"global":{"order":["mullvad","nordvpn"],"blockedRoutes":[]},"hosts":[]}`;
+    h.evidence = &c.dialEvidence;
+    h.failWith["de"] = "tcp";
+    h.failWith["nord-se"] = "socks5";
+    c.dialEvidence.begin(redis, cfg, sid, unixMsNow());
+    h.connect(cfg.host);
+    c.finishDialEvidence(c.dialEvidence.exhausted ? AttemptOutcome.exhausted : AttemptOutcome.excluded);
+    checks ~= Ircv3Check("complete typed provider exhaustion, not two candidate failures", results() == ["exhausted"]);
+    h.failWith["nord-se"] = "tls";
+    c.dialEvidence.begin(redis, cfg, sid, unixMsNow());
+    h.connect(cfg.host);
+    c.finishDialEvidence(c.dialEvidence.exhausted ? AttemptOutcome.exhausted : AttemptOutcome.excluded);
+    checks ~= Ircv3Check("TLS is not a provider failure", results() == ["exhausted", "excluded"]);
+    h.failWith.remove("nord-se");
+    foreach (backlog; [false, true]) {
+        c.dialEvidence.begin(redis, cfg, sid, unixMsNow());
+        h.connect(cfg.host);
+        enforce(h.failed is null && !c.dialEvidence.exhausted);
+        c.holderInstance = c.dialEvidence.holder = "holder-a";
+        c.holderConnId = c.dialEvidence.socket = randomUUID().toString();
+        auto relay = listenTCP(0, (TCPConnection peer) {
+            try {
+                scope(exit) peer.close();
+                while (!(cast(const(char)[])peer.readLine(65536, "\n")).startsWith("USER ")) {}
+                peer.write(":s 001 me :Welcome\r\n:s 001 me :Duplicate\r\n:s 376 me :End of MOTD\r\n");
+                peer.flush();
+            } catch (Exception) { /* the client asserts the received registration */ }
+        }, "127.0.0.1");
+        scope(exit) relay.stopListening();
+        c.connection = connectTCP("127.0.0.1", relay.bindAddress.port);
+        scope(exit) if (c.transportAlive) c.transportClose();
+        c.state = ConnectionState.connecting;
+        c.attachBacklogBytes = backlog ? 1000 : 0;
+        c.performRegistration(2000);
+        c.finishDialEvidence(AttemptOutcome.registered);
+        const outcomes = results();
+        checks ~= Ircv3Check(backlog ? "backlog welcome cannot register a watch success"
+            : "first 001 after successful fallback replaces failures; duplicate ignored",
+            outcomes.length == (backlog ? 4 : 3) && outcomes[$-1] == (backlog ? "excluded" : "registered"));
+    }
+    c.dialEvidence.begin(redis, cfg, sid, unixMsNow());
+    h.connect(cfg.host);
+    c.dialEvidence.observe(1);
+    c.finishDialEvidence(AttemptOutcome.registered);
+    checks ~= Ircv3Check("revision change invalidates an in-flight attempt", results()[$-1] == "excluded");
+    excludeManualEvidence(redis, id);
+    c.dialEvidence.begin(redis, cfg, sid, unixMsNow());
+    checks ~= Ircv3Check("manual reconnect is not attributable to the policy", !c.dialEvidence.attempt.length);
+    db.hdel(watch.cohort, "x:" ~ watch.member(id));
+    c.dialEvidence.begin(redis, cfg, sid, unixMsNow());
+    h.connect(cfg.host);
+    db.hset(RedisKeys.networkAssignments(), id, "engine-b");
+    c.finishDialEvidence(AttemptOutcome.registered);
+    checks ~= Ircv3Check("an ownership change invalidates collection, never votes success",
+        db.hget(watch.cohort, "!") == "gap" && results().length == 5);
+    import ircfiber.irc.config_evidence : placementEvidence;
+    auto placement = watch;
+    placement.id = randomUUID().toString();
+    placement.engineId = sid;
+    scope(exit) db.del(placement.cohort);
+    db.set(evidenceDescriptor, placement.encode());
+    db.hset(placement.cohort, "ready", placement.id);
+    placementEvidence(redis, placement, id, cfg, sid, "engine-b", placement.revision);
+    const record = parseJsonString(db.hget(placement.cohort, "p:" ~ placement.member(id)));
+    const endpoint = record["endpoint"].get!string;
+    auto edited = cfg;
+    edited.port++;
+    checks ~= Ircv3Check("claim identity includes port and TLS, not only hostname",
+        endpoint == placement.endpoint(cfg) && endpoint != placement.endpoint(edited));
+    edited = cfg;
+    edited.tls = TLSMode.disabled;
+    checks ~= Ircv3Check("TLS changes cannot inherit a placement vote", endpoint != placement.endpoint(edited));
+    db.hdel(placement.cohort, "p:" ~ placement.member(id));
+    db.hset(placement.cohort, "m:" ~ placement.member(id), "1");
+    placementEvidence(redis, placement, id, cfg, sid, "engine-b", placement.revision);
+    checks ~= Ircv3Check("previously assigned networks cannot become new placement votes",
+        !db.hget(placement.cohort, "p:" ~ placement.member(id)).length && db.hget(placement.cohort, "!") == "gap");
+    return checks;
 }
 
 version (FiberMlsWireHarness)
@@ -7651,6 +7818,8 @@ final class PersistentIRCClient {
         string             holderInstance;
         long               holderConnectedAtMs;
         long               observed001AtMs;
+        DialEvidence       dialEvidence;
+        string             previousRegistrationEpoch;
         long               externalRefusalAtMs;
         string             externalRefusalReason;
         bool               registrationPermit;
@@ -8887,6 +9056,7 @@ final class PersistentIRCClient {
     /// registered upstream. `graceful == false` (or `usersDropped`) means
     /// the member lists may have drifted: re-sync every channel with NAMES.
     void attachHeld(AttachResult r, SessionSnapshot s, bool graceful) {
+        finishDialEvidence(AttemptOutcome.excluded);
         connection = r.stream;
         holderConnId = r.entry.id;
         holderInstance = r.entry.instance;
@@ -9522,7 +9692,7 @@ final class PersistentIRCClient {
         while (true) {
             requireMaintenanceRegistration();
             if (!mayDial()) throw new HolderUnavailableException("registration wait cancelled");
-            requirePermittedRoute(config.host, config.routing, kind);
+            requirePermittedRoute(config.host, config.routing, kind, dialEvidence.attempt.length ? &dialEvidence : null);
             validateFrozenDial(req, kind);
             if (!mayDial()) throw new HolderUnavailableException("registration wait cancelled");
             if (concreteDialIdentity(req) != identity)
@@ -10019,6 +10189,7 @@ final class PersistentIRCClient {
     /// before each reconnect attempt so a stale lag/uptime/TLS tuple
     /// from the previous socket never leaks into the next snapshot.
     private void resetConnectionTelemetry() nothrow {
+        finishDialEvidence(AttemptOutcome.excluded);
         // Every connect attempt and every disconnect passes through here, so
         // this is the one place that guarantees a slot hold cannot outlive
         // the socket that took it.
@@ -10030,7 +10201,9 @@ final class PersistentIRCClient {
         // Identity proof and discovery are per socket: a reconnect starts
         // unverified and forgets every probe the old socket carried.
         ownPrefix = "";
-        // So are the epoch and the observed services login.
+        // Keep only the previous registration's opaque identity for linking a
+        // fresh automatic dial to a watch. It is neither live nor handed off.
+        if (connectionEpoch.length) previousRegistrationEpoch = connectionEpoch;
         connectionEpoch = "";
         servicesAccount = "";
         servicesAccountState = ServicesAccountState.unknown;
@@ -12800,6 +12973,25 @@ final class PersistentIRCClient {
         }
     }
 
+    private void finishDialEvidence(AttemptOutcome outcome) nothrow {
+        if (!dialEvidence.attempt.length) return;
+        // Consume before any yielding read: a superseding dial/duplicate 001
+        // cannot consume it again or inherit an earlier socket's result.
+        auto pending = dialEvidence;
+        dialEvidence = DialEvidence.init;
+        long now;
+        try {
+            now = unixMsNow();
+            if (outcome != AttemptOutcome.excluded) {
+                auto policy = currentRoutingPolicy(config.host, config.routing);
+                pending.observe(policy.revision);
+                if (!policy.available || getStopping || isShutdownRequested || detachedForHotSwap
+                        || maintenanceActive() || bannedInSession()) outcome = AttemptOutcome.excluded;
+            }
+        } catch (Exception) { outcome = AttemptOutcome.excluded; }
+        pending.finish(redis, config, outcome, now);
+    }
+
     /// One holder-backed connect through the egress policy loop. Sets the
     /// transport, the holder connection id, the active egress/socket
     /// bookkeeping and the TLS details; emits the post-connect timeline.
@@ -12875,7 +13067,7 @@ final class PersistentIRCClient {
                             if (row.isOwnedBy(ownerId)) updateConfig(row.config);
                             throw new HolderUnavailableException("canonical dial configuration changed");
                         }
-                        requirePermittedRoute(config.host, config.routing, kind);
+                        requirePermittedRoute(config.host, config.routing, kind, dialEvidence.attempt.length ? &dialEvidence : null);
                         validateConnectionLease();
                         validateConcreteDial(req, trialToken, dialIdentity);
                     },
@@ -12947,10 +13139,19 @@ final class PersistentIRCClient {
             if (maintenanceActive()) {
                 connection = dialFrozenRoute(holder, tag, tlsMode, &onDialEvent, used, dr, &ownedDial);
             } else {
+                finishDialEvidence(AttemptOutcome.excluded);
+                if (!dialPlainFallback) dialEvidence.begin(redis, config, serverId, now, previousRegistrationEpoch);
+                scope(failure) finishDialEvidence(dialEvidence.exhausted
+                    ? AttemptOutcome.exhausted : AttemptOutcome.excluded);
                 connection = happyEyeballsConnect(holder, tag, config.host, config.port, tlsMode,
                     config.routing, lacksLogin,
                     resolveIpv6Bind(), &onDialEvent, avoidEgressLabel, used, dr,
-                    &mayDial, &ownedDial, refusedRoutes, false, dialAddresses());
+                    &mayDial, &ownedDial, refusedRoutes, false, dialAddresses(),
+                    dialEvidence.attempt.length ? &dialEvidence : null);
+                if (dialEvidence.attempt.length) {
+                    dialEvidence.socket = dr.id;
+                    dialEvidence.holder = dr.instance;
+                }
             }
             holderConnId = dr.id;
             routeDialed = true;
@@ -13608,6 +13809,9 @@ final class PersistentIRCClient {
                             externalRefusalAtMs = 0;
                             externalRefusalReason = "";
                             releaseRegistrationPermit();
+                            finishDialEvidence(config.sasl != SASLMechanism.none && !saslSucceeded
+                                ? AttemptOutcome.excluded
+                                : dialEvidence.welcome(holderConnId, holderInstance, lineFromBacklog));
                             // Registration NICK has no separate echo: 001 is
                             // its confirmation, not an outstanding /nick.
                             const welcomeParams = evt.getParams();
