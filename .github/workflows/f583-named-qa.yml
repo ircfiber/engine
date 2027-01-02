@@ -1,0 +1,87 @@
+name: f583-named-qa
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/f583-named-qa.yml'
+      - 'source/connection_registration_test.d'
+      - 'source/history_storage_test.d'
+      - 'dub.sdl'
+      - 'dub.selections.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f583-named-qa
+  cancel-in-progress: false
+
+jobs:
+  named:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      redis:
+        image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Assert common pin + toolchain log
+        run: |
+          entry=$(git ls-tree --format='%(objectmode) %(objecttype) %(objectname)' HEAD -- common)
+          echo "$entry"
+          test "${entry##* }" = "101fadecae5a890737c4c3749c720c4c9b8ecf51"
+          dub --version
+          ldc2 --version
+      - name: Checkout pinned common
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ircfiber/common
+          ref: 101fadecae5a890737c4c3749c720c4c9b8ecf51
+          path: common
+          persist-credentials: false
+      - name: Host packages, prefill locked deps, apply guarded patches
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev zlib1g-dev build-essential git patch
+          python3 - <<'PYEOF'
+          import json, subprocess
+          seen = {}
+          for path in ("dub.selections.json", "common/dub.selections.json"):
+              with open(path) as f:
+                  versions = json.load(f).get("versions", {})
+              pairs = versions.items() if isinstance(versions, dict) else ((p["name"], p["version"]) for p in versions)
+              for name, version in pairs:
+                  seen[name] = version
+          print(f"prefill versions: {len(seen)}")
+          for name, version in sorted(seen.items()):
+              subprocess.run(["dub", "fetch", name, f"--version={version}"], check=True)
+          PYEOF
+          dub fetch vibe-stream --version=1.4.1
+          bash scripts/apply-vibe-stream-patches.sh ~/.dub
+          dub fetch vibe-serialization --version=1.2.0
+          bash common/scripts/apply-vibe-serialization-patches.sh ~/.dub
+          dub fetch vibe-d --version=0.10.3
+          bash common/scripts/apply-vibe-mongodb-patches.sh ~/.dub
+          rm -rf ~/.dub/cache/irc-fiber-common ~/.dub/cache/irc-fiber
+          sha256sum dub.selections.json common/dub.selections.json
+      - name: connection-registration-test
+        env:
+          IRCFIBER_HISTORY_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+        run: |
+          dub build --config=connection-registration-test --compiler=ldc2 --skip-registry=all
+          ./connection-registration-test
+      - name: history-storage-test
+        env:
+          IRCFIBER_HISTORY_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+        run: |
+          dub build --config=history-storage-test --compiler=ldc2 --skip-registry=all
+          ./history-storage-test
